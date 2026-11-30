@@ -1,0 +1,6 @@
+# runtime artifacts
+logs/
+dist/
+# machine-specific config — ship apps_config.example.json instead
+apps_config.json
+node_modules/

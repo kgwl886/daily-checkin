@@ -1,0 +1,79 @@
+{
+  "comment": "每日签到/领积分配置模板。复制本文件为 apps_config.json 后按你的实际安装路径修改：actions=要点击的按钮文字（先精确后模糊）；done=出现即视为完成；openers=先点开的入口文字；refreshAt=每日刷新时间(HH:mm)，此前跳过；retries=NOTFOUND 时每 5 秒重试次数；keepRunning=false 时工具自己启动的客户端签到后会被关掉；webview2=true 的应用（Tauri/WebView2）通过环境变量注入调试端口；bubble=true 走 closed-shadow 气泡专用流程；lsKey=用 localStorage 键做兜底判定。",
+  "apps": [
+    {
+      "name": "Trae CN",
+      "enabled": true,
+      "note": "启动后自动弹出的每日签到活动弹窗，按钮文字服务端下发（通常「签到」），点完变「已签到」",
+      "process": "Trae CN",
+      "exe": "C:\\Users\\<you>\\AppData\\Local\\Programs\\Trae CN\\Trae CN.exe",
+      "port": 9410,
+      "waitSeconds": 60,
+      "retries": 8,
+      "keepRunning": false,
+      "openers": [],
+      "actions": ["签到", "立即签到", "签到领积分", "Check In"],
+      "done": ["已签到", "该设备今日已参与签到", "Check-in complete"]
+    },
+    {
+      "name": "Qoder CN",
+      "enabled": true,
+      "note": "权益中心每日领 100 Credits：打开用户菜单 → 权益中心 → iframe 弹窗点「领取」；每天 10:00 (UTC+8) 刷新，refreshAt 之前跳过以免把昨天的「已领取」误判为今天",
+      "process": "Qoder CN",
+      "exe": "C:\\Program Files\\Qoder CN\\Qoder CN.exe",
+      "port": 9411,
+      "waitSeconds": 60,
+      "retries": 8,
+      "keepRunning": false,
+      "refreshAt": "10:05",
+      "openers": ["打开用户菜单", "权益中心"],
+      "actions": ["领取", "+ 100", "立即领取"],
+      "done": ["领取成功", "已领取", "今日已领取", "明日再来", "已签到"]
+    },
+    {
+      "name": "WorkBuddy",
+      "enabled": true,
+      "note": "Buddy加油站气泡在独立 BrowserView 的 closed shadow 轮播里，bubble 开关走 CDP 穿透流程",
+      "process": "WorkBuddy",
+      "exe": "C:\\Program Files\\WorkBuddy\\WorkBuddy.exe",
+      "port": 9413,
+      "waitSeconds": 45,
+      "retries": 10,
+      "keepRunning": false,
+      "bubble": true,
+      "openers": [],
+      "actions": ["领取", "签到", "加油站", "立即领取"],
+      "done": ["已领取", "已签到", "明日再来"]
+    },
+    {
+      "name": "豆包",
+      "enabled": true,
+      "note": "每日首次登录左下角自动弹出签到入口；exe 要指向 app\\Doubao.exe（外层 Doubao.exe 是启动器会吞参数）",
+      "process": "Doubao",
+      "exe": "C:\\Doubao\\app\\Doubao.exe",
+      "port": 9414,
+      "waitSeconds": 45,
+      "retries": 6,
+      "keepRunning": false,
+      "openers": [],
+      "actions": ["签到", "领取", "立即领取", "去领取", "领积分"],
+      "done": ["已签到", "明日再来", "已领取"]
+    },
+    {
+      "name": "Tuanjie Cowork",
+      "enabled": true,
+      "note": "Tauri/WebView2 应用，webview2=true 走环境变量注入调试端口；左下角每日签到卡（今日签到 +300），领完几秒自动消失，lsKey 兜底判定；建议删除其 HKCU Run 自启项否则工具永远无法接管",
+      "process": "cowork",
+      "exe": "C:\\Program Files\\Tuanjie Cowork\\cowork.exe",
+      "port": 9415,
+      "waitSeconds": 60,
+      "retries": 12,
+      "keepRunning": false,
+      "webview2": true,
+      "openers": [],
+      "actions": ["今日签到"],
+      "done": ["已签到（", "已自动签到（"],
+      "lsKey": "codely.dailyCheckInCard.handledDays"
+    }
+  ]
+}
