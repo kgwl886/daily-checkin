@@ -112,6 +112,7 @@ Start-ScheduledTask -TaskName DailyCheckin
   "port": 9410,
   "waitSeconds": 50,
   "retries": 8,
+  "notfoundRecheck": 2,
   "keepRunning": false,
   "openers": [],
   "actions": ["签到", "领取积分"],
@@ -120,6 +121,9 @@ Start-ScheduledTask -TaskName DailyCheckin
 ```
 
 - `retries`：一次没找到按钮时，每隔 5 秒重试一次（IDE 面板加载慢时有用）。
+- `notfoundRecheck`：弹窗型应用当天 NOTFOUND 时不立即盖章收尾，而是记为「待复核」，
+  10 分钟巡查任务会在当天自动补开应用重试这么多次（开机网络没就绪、弹窗延迟下发时
+  兜底），用完次数才锁定当天。给 0 或不配则保持旧行为（NOTFOUND 直接盖章）。
 - `openers`：先要点开的入口文字（部分匹配），点完再找 `actions`；只点一次，防止反复开关菜单。
 
 - `actions`：要去点的按钮文字，**先精确匹配、再部分匹配**（不区分大小写），命中的元素里选面积最小的那个点。

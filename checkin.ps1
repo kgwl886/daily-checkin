@@ -42,6 +42,22 @@ $Cfg = Get-Content -Path $CfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
 Log ("==== run start (mode={0}) ====" -f $Mode)
 $results = @()
 
+# Launch runs may fire right at logon, before the network is up. Signin
+# popups are server-delivered (Trae GTM), so a dead connection produced
+# false NOTFOUNDs that then stamped the whole day as handled. Wait up to
+# 40s for connectivity; the passive watch never launches, so skip it there.
+if ($Mode -eq 'run' -and -not $Passive) {
+    $netOk = $false
+    for ($ni = 0; $ni -lt 40; $ni++) {
+        try {
+            $null = Invoke-WebRequest -Uri 'https://www.baidu.com' -UseBasicParsing -TimeoutSec 2
+            $netOk = $true; break
+        } catch { Start-Sleep -Seconds 1 }
+    }
+    if ($netOk) { Log ("network ready after {0}s" -f $ni) }
+    else { Log 'network NOT ready after 40s, continuing anyway' }
+}
+
 # ──────────────────────────────────────────────
 #  Coordinate-click helpers for "clickcard" apps.
 #  Tuanjie's new version renders the signin card ONLY in normally launched
@@ -196,6 +212,18 @@ foreach ($a in $Cfg.apps) {
     $safe = ($a.name -replace '[\\/:*?"<>|\s]', '_')
     $appStamp = Join-Path $LogDir ("lastrun_{0}.txt" -f $safe)
 
+    # Pending re-check: "PENDING <date> <n>" means a NOTFOUND conclusion was
+    # recorded today for an app with notfoundRecheck configured, with n of
+    # those re-checks already spent. The watch task relaunches such apps
+    # (bounded by notfoundRecheck) instead of locking the day as handled.
+    $pending = 0
+    if (Test-Path $appStamp) {
+        $lastRaw = (Get-Content $appStamp -Raw -ErrorAction SilentlyContinue).Trim()
+        if ($lastRaw -match '^PENDING (\d{4}-\d{2}-\d{2}) (\d+)$' -and $Matches[1] -eq $Today) {
+            $pending = [int]$Matches[2]
+        }
+    }
+
     if ($Mode -eq 'run' -and -not $Only -and -not $Force) {
         if (Test-Path $appStamp) {
             $last = (Get-Content $appStamp -Raw -ErrorAction SilentlyContinue).Trim()
@@ -225,11 +253,15 @@ foreach ($a in $Cfg.apps) {
     $started = $false
     $procs = @(Get-Process -Name $a.process -ErrorAction SilentlyContinue)
 
-    # ── Passive watch mode: never launch anything, only serve apps that the
-    #    user is already running (cheap probe for the recurring watch task). ──
+    # ── Passive watch mode: never launch anything, EXCEPT apps parked in the
+    #    pending NOTFOUND re-check state (bounded by their notfoundRecheck). ──
     if ($Passive -and $procs.Count -eq 0) {
-        Log ("SKIP {0}: passive watch, app not running" -f $a.name)
-        continue
+        if ($pending -gt 0) {
+            Log ("RECHECK {0}: pending notfound re-check, launching" -f $a.name)
+        } else {
+            Log ("SKIP {0}: passive watch, app not running" -f $a.name)
+            continue
+        }
     }
 
     # ── Coordinate-click path: the user's own instance is running (no debug
@@ -333,12 +365,23 @@ foreach ($a in $Cfg.apps) {
         # Stamp the day when the app reached a conclusion: OK / ALREADY /
         # NOTFOUND (popup genuinely absent today). No stamp for SKIP (user's
         # own instance may close later), FAIL (transient) or UNVERIFIED (want
-        # a re-run to verify the claim landed).
+        # a re-run to verify the claim landed). NOTFOUND for apps with
+        # notfoundRecheck first goes to PENDING so the watch task relaunches
+        # them later the same day (popup may show up late, e.g. slow network
+        # after boot) before the day is locked as handled.
         if (-not $Only) {
-            $concl = ($out -match '\bOK\b|ALREADY') -or (($out -match 'NOTFOUND') -and -not $a.clickcard)
+            $isNF = $out -match 'NOTFOUND'
+            $concl = ($out -match '\bOK\b|ALREADY') -or ($isNF -and -not $a.clickcard)
             if ($concl) {
-                Set-Content -Path $appStamp -Value $Today -Encoding UTF8
-                Log ("stamp {0}: {1} recorded" -f $a.name, $Today)
+                $maxRe = 0
+                if ($a.notfoundRecheck) { $maxRe = [int]$a.notfoundRecheck }
+                if ($isNF -and $maxRe -gt 0 -and $pending -lt $maxRe) {
+                    Set-Content -Path $appStamp -Value ("PENDING {0} {1}" -f $Today, ($pending + 1)) -Encoding UTF8
+                    Log ("stamp {0}: PENDING {1}/{2} recorded (will re-check today)" -f $a.name, ($pending + 1), $maxRe)
+                } else {
+                    Set-Content -Path $appStamp -Value $Today -Encoding UTF8
+                    Log ("stamp {0}: {1} recorded" -f $a.name, $Today)
+                }
             } else {
                 Log ("stamp {0}: NOT set, a later trigger will retry" -f $a.name)
             }
