@@ -24,7 +24,7 @@ if (Test-Path (Join-Path $SkillSrc 'references')) { Copy-Item (Join-Path $SkillS
 
 # tool files as skill assets (what gets copied onto the target machine)
 New-Item -ItemType Directory -Force -Path (Join-Path $SkillDst 'assets') | Out-Null
-foreach ($f in @('checkin.ps1', 'cdp.js', 'install.ps1', 'server.js', 'apps_config.example.json')) {
+foreach ($f in @('checkin.ps1', 'cdp.js', 'install.ps1', 'detect_apps.ps1', 'server.js', 'apps_config.example.json')) {
     Copy-Item (Join-Path $Root $f) (Join-Path $SkillDst 'assets')
 }
 if (Test-Path (Join-Path $Root 'public')) { Copy-Item (Join-Path $Root 'public') (Join-Path $SkillDst 'assets\public') -Recurse }

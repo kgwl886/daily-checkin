@@ -15,13 +15,16 @@ via Chrome DevTools Protocol — no account passwords are read or stored.
 
 2. **Install dir** — default `%USERPROFILE%\daily-checkin`. Confirm with the
    user if they prefer another folder, then copy EVERYTHING from this skill's
-   `assets/` into it (checkin.ps1, cdp.js, install.ps1, server.js,
-   apps_config.example.json, public/).
+   `assets/` into it (checkin.ps1, cdp.js, install.ps1, detect_apps.ps1,
+   server.js, apps_config.example.json, public/).
 
-3. **Configure** — copy `apps_config.example.json` to `apps_config.json` in the
-   install dir. For each app entry:
-   - Verify the app is actually installed; set `enabled: false` for missing ones.
-   - Fix `exe` to the real install path (default paths and how to detect them
+3. **Configure** — run `powershell -NoProfile -ExecutionPolicy Bypass -File detect_apps.ps1`
+   in the install dir. It auto-detects installed clients (running processes,
+   well-known install dirs on all fixed drives, Start Menu/Desktop shortcuts,
+   registry uninstall entries) and writes `apps_config.json`; undetected apps
+   are disabled. Only for apps still missing afterwards:
+   - Verify the app is actually installed; keep `enabled: false` for missing ones.
+   - Fix `exe` manually (default paths and how to detect them
      are in [references/apps.md](references/apps.md)).
    - Keep ports unique (one per app); change them if they collide with anything.
    - Only edit `exe`, `enabled`, `port` unless the user asks for rule changes.

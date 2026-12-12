@@ -25,6 +25,15 @@ if ($Uninstall) {
 
 if (-not (Test-Path $Script)) { throw "checkin.ps1 not found: $Script" }
 
+# Auto-detect installed clients first: generates apps_config.json on fresh
+# clones, repairs missing exe paths on existing ones (never overwrites custom
+# rules whose exe still exists).
+$Detect = Join-Path $Root 'detect_apps.ps1'
+if (Test-Path $Detect) { & $Detect }
+if (-not (Test-Path (Join-Path $Root 'apps_config.json'))) {
+    throw "apps_config.json missing after detection. Run detect_apps.ps1 and edit it manually."
+}
+
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
     -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Mode run' -f $Script)
 

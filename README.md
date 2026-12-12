@@ -9,8 +9,9 @@
 | --- | --- |
 | `checkin.ps1` | 主引擎：读配置 → 启动客户端（带调试端口）→ 调用 `cdp.js` 签到 → 关闭 |
 | `cdp.js` | CDP 驱动：扫页面文字、找按钮、发真实鼠标点击、复验结果 |
-| `apps_config.json` | 每个客户端的进程名、exe 路径、端口、按钮文字规则 |
-| `install.ps1` | 注册 / 移除「登录时触发」的计划任务 |
+| `apps_config.json` | 每个客户端的进程名、exe 路径、端口、按钮文字规则（由 `detect_apps.ps1` 自动生成） |
+| `detect_apps.ps1` | 自动识别本机已安装的客户端并生成/修复配置：运行进程 → 各盘常见安装目录 → 开始菜单/桌面快捷方式 → 注册表卸载项 |
+| `install.ps1` | 注册 / 移除「登录时触发」的计划任务（先自动运行 `detect_apps.ps1`） |
 | `server.js` | 本地控制台服务（零依赖，127.0.0.1:9420） |
 | `public/index.html` | 控制台页面：开关、单独/全部运行、编辑规则、看日志 |
 | `ui.bat` | 双击启动控制台 |
@@ -47,7 +48,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File export_skill.ps1
 skill 的真实内容在仓库的 `skill\daily-checkin\`（`SKILL.md` + `references\apps.md`），
 `export_skill.ps1` 会把工具脚本作为 `assets\` 一并打入。注意 `apps_config.json` 含本机
 路径，已在 `.gitignore` 排除——仓库与 skill 包都只带 `apps_config.example.json` 模板，
-导入后由 Agent（或用户）按实际安装路径生成正式配置。
+导入后运行 `detect_apps.ps1` 即可自动识别已安装的客户端并生成正式配置。
 
 ## 安装（只需一次）
 
@@ -55,7 +56,12 @@ skill 的真实内容在仓库的 `skill\daily-checkin\`（`SKILL.md` + `referen
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\install.ps1"
 ```
 
-默认注册任务 `DailyCheckin`：**当前用户登录时**运行一次，窗口隐藏，跑完即退。
+**无需手动配置路径**：安装时会先运行 `detect_apps.ps1`，自动识别本机已安装的客户端
+（运行中的进程 → 各盘常见安装目录 → 开始菜单/桌面快捷方式 → 注册表卸载项），
+生成 `apps_config.json`；识别不到的客户端自动停用并提示，之后装好重跑一次探测即可。
+已有配置里路径仍然有效的条目不会被改动，自定义规则安全。
+
+然后注册任务 `DailyCheckin`：**当前用户登录时**运行一次，窗口隐藏，跑完即退。
 也可以改成固定时间（例如 9:30）：
 
 ```powershell
