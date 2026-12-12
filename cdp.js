@@ -192,6 +192,7 @@ return JSON.stringify({ s: 'FOUND', t: acts[0].t, x: acts[0].x, y: acts[0].y, n:
       let openerIdx = 0;
       let foundHits = 0;
       let finished = false;
+      let stagnant = 0; // consecutive rounds with no progress
       for (let round = 0; round < 8 && !finished; round++) {
         const targets = await listTargets();
         const pages = targets.filter(t => t.type === 'page' || (t.type === 'iframe' && /^https?:\/\//.test(t.url || '')));
@@ -260,7 +261,17 @@ return JSON.stringify({ s: 'FOUND', t: acts[0].t, x: acts[0].x, y: acts[0].y, n:
           }
           try { ws.close(); } catch {}
         }
-        if (!finished && !progressed) await sleep(2500); // give new targets time to appear
+        if (!finished && !progressed) {
+          stagnant++;
+          // 连续 3 轮毫无进展且没有待点入口、没点过按钮 → UI 已静止，
+          // 继续扫完剩余轮次只是烧时间（NOTFOUND 应用一轮 ~3s）。若点击过
+          // 按钮（foundHits>0）或还有 openers 没点（openerIdx>0），仍保留
+          // 全部轮次等弹窗/iframe 出现。
+          if (stagnant >= 3 && openerIdx === 0 && foundHits === 0) break;
+          await sleep(2500); // give new targets time to appear
+        } else if (!finished) {
+          stagnant = 0;
+        }
       }
       console.log(verdict);
       done(0);

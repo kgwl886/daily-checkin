@@ -1,7 +1,8 @@
 param(
     [ValidateSet('run', 'scan')] [string]$Mode = 'run',
     [string]$Only = '',
-    [switch]$Force   # bypass per-app once-per-day stamps
+    [switch]$Force,   # bypass per-app once-per-day stamps
+    [switch]$Passive  # watch mode: never launch apps, only handle already-running ones
 )
 
 $ErrorActionPreference = 'Continue'
@@ -41,6 +42,154 @@ $Cfg = Get-Content -Path $CfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
 Log ("==== run start (mode={0}) ====" -f $Mode)
 $results = @()
 
+# ──────────────────────────────────────────────
+#  Coordinate-click helpers for "clickcard" apps.
+#  Tuanjie's new version renders the signin card ONLY in normally launched
+#  instances (never in the debug-launched DOM) and writes handledDays on
+#  display, so the lsKey check became a false ALREADY. When the user's own
+#  instance is running we locate the main window, confirm the green claim
+#  button by pixel color in the card area, then click it.
+# ──────────────────────────────────────────────
+if (-not ('WinCard' -as [type])) {
+Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class WinCard {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);
+}
+"@
+}
+
+function Get-CardWindowRect([string]$procName) {
+    [WinCard]::SetProcessDPIAware() | Out-Null
+    $script:cardRect = $null
+    $bestArea = 0
+    $cb = {
+        param($h, $l)
+        if ([WinCard]::IsWindowVisible($h)) {
+            $wpid = 0
+            [WinCard]::GetWindowThreadProcessId($h, [ref]$wpid) | Out-Null
+            $p = Get-Process -Id $wpid -ErrorAction SilentlyContinue
+            if ($p -and $p.ProcessName -eq $procName) {
+                $cn = New-Object System.Text.StringBuilder 128
+                [WinCard]::GetClassName($h, $cn, 128) | Out-Null
+                # Tuanjie is a Tauri app: main window class is "Tauri Window".
+                # Pet windows use the same class but park off-screen at -10000.
+                if ($cn.ToString() -match 'Tauri Window|Chrome_WidgetWin') {
+                    $r = New-Object WinCard+RECT
+                    [WinCard]::GetWindowRect($h, [ref]$r) | Out-Null
+                    if ($r.L -gt -1000 -and $r.T -gt -1000) {
+                        $w = $r.R - $r.L; $ht = $r.B - $r.T
+                        if ($w -ge 600 -and $ht -ge 400 -and ($w * $ht) -gt $bestArea) {
+                            $bestArea = $w * $ht
+                            $script:cardRect = @{ L = $r.L; T = $r.T; R = $r.R; B = $r.B }
+                        }
+                    }
+                }
+            }
+        }
+        return $true
+    }
+    [WinCard]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
+    return $script:cardRect
+}
+
+function Find-GreenButton($rect) {
+    # Scan the window bottom-left corner for the signin claim button.
+    # The card also overlaps the green "upgrade plan" sidebar button, so a
+    # bare green hit is not enough: the claim button is ~130 logical px wide
+    # and ~32 tall, while the upgrade button is ~190 wide and ~60 tall.
+    # We accept horizontal green runs of 100-340 physical px whose VERTICAL
+    # green extent at the run center is <= 80 physical px, preferring the
+    # bottom-most candidate. Returns screen coords or $null.
+    try { Add-Type -AssemblyName System.Drawing } catch {}
+    $mTop = 320; $mRight = [Math]::Min(520, $rect.R - $rect.L); $mBottom = 30
+    $x0 = $rect.L; $y0 = $rect.B - $mTop
+    $w = $mRight; $h = $mTop - $mBottom
+    if ($w -le 0 -or $h -le 0) { return $null }
+    $bmp = New-Object System.Drawing.Bitmap($w, $h)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($x0, $y0, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+    $g.Dispose()
+    $cands = @()
+    for ($yy = 0; $yy -lt $h; $yy += 2) {
+        $run = 0; $sx = 0
+        for ($xx = 0; $xx -lt $w; $xx++) {
+            $p = $bmp.GetPixel($xx, $yy)
+            $isG = ($p.G -gt 130) -and (($p.G - $p.R) -gt 50) -and (($p.G - $p.B) -gt 40)
+            if ($isG) { if ($run -eq 0) { $sx = $xx }; $run++ }
+            else {
+                if ($run -ge 100 -and $run -le 340) {
+                    $cx = $sx + [int]($run / 2)
+                    # vertical extent at the run center
+                    $v = 0
+                    for ($v2 = $yy; $v2 -lt $h; $v2++) {
+                        $p2 = $bmp.GetPixel($cx, $v2)
+                        $g2 = ($p2.G -gt 130) -and (($p2.G - $p2.R) -gt 50) -and (($p2.G - $p2.B) -gt 40)
+                        if ($g2) { $v++ } else { break }
+                    }
+                    for ($v2 = $yy - 1; $v2 -ge 0; $v2--) {
+                        $p2 = $bmp.GetPixel($cx, $v2)
+                        $g2 = ($p2.G -gt 130) -and (($p2.G - $p2.R) -gt 50) -and (($p2.G - $p2.B) -gt 40)
+                        if ($g2) { $v++ } else { break }
+                    }
+                    if ($v -le 80) { $cands += @{ x = $x0 + $cx; y = $y0 + $yy; w = $run; v = $v } }
+                }
+                $run = 0
+            }
+        }
+        if ($run -ge 100 -and $run -le 340) { $cands += @{ x = $x0 + $sx + [int]($run / 2); y = $y0 + $yy; w = $run; v = -1 } }
+    }
+    $bmp.Dispose()
+    # bottom-most candidate wins
+    $best = $null
+    foreach ($c in $cands) { if (-not $best -or $c.y -gt $best.y) { $best = $c } }
+    if ($best) { return @{ x = $best.x; y = $best.y; w = $best.w } }
+    return $null
+}
+
+function Invoke-CardClick($hwndRect, $x, $y) {
+    # Bring the window to the foreground first so the click cannot land on a
+    # covering window; simulate a tap on ALT to bypass foreground restrictions.
+    $hwnd = [IntPtr]::Zero
+    $cb2 = {
+        param($h, $l)
+        $r2 = New-Object WinCard+RECT
+        [WinCard]::GetWindowRect($h, [ref]$r2) | Out-Null
+        if ($r2.L -eq $hwndRect.L -and $r2.T -eq $hwndRect.T -and $r2.R -eq $hwndRect.R -and $r2.B -eq $hwndRect.B) {
+            $script:cardHwnd = $h
+            return $false
+        }
+        return $true
+    }
+    $script:cardHwnd = [IntPtr]::Zero
+    [WinCard]::EnumWindows($cb2, [IntPtr]::Zero) | Out-Null
+    if ($script:cardHwnd -ne [IntPtr]::Zero) {
+        [WinCard]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)   # ALT down
+        [WinCard]::SetForegroundWindow($script:cardHwnd) | Out-Null
+        [WinCard]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)   # ALT up (KEYEVENTF_KEYUP)
+        Start-Sleep -Milliseconds 350
+    }
+    [WinCard]::SetCursorPos([int]$x, [int]$y) | Out-Null
+    Start-Sleep -Milliseconds 150
+    [WinCard]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)       # LEFTDOWN
+    Start-Sleep -Milliseconds 60
+    [WinCard]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)       # LEFTUP
+}
+
 foreach ($a in $Cfg.apps) {
     if ($Only -and $a.name -ne $Only) { continue }
 
@@ -76,8 +225,53 @@ foreach ($a in $Cfg.apps) {
     $started = $false
     $procs = @(Get-Process -Name $a.process -ErrorAction SilentlyContinue)
 
+    # ── Passive watch mode: never launch anything, only serve apps that the
+    #    user is already running (cheap probe for the recurring watch task). ──
+    if ($Passive -and $procs.Count -eq 0) {
+        Log ("SKIP {0}: passive watch, app not running" -f $a.name)
+        continue
+    }
+
+    # ── Coordinate-click path: the user's own instance is running (no debug
+    #    port). Find the card button by pixel color and click it. ──
+    if ($a.clickcard -and $procs.Count -gt 0 -and -not (Test-CdpPort $port)) {
+        $rect = Get-CardWindowRect $a.process
+        $btn = if ($rect) { Find-GreenButton $rect } else { $null }
+        if ($btn) {
+            Log ("CARD {0}: green button found at ({1},{2}) run={3}px" -f $a.name, $btn.x, $btn.y, $btn.w)
+            Invoke-CardClick $rect $btn.x $btn.y
+            Start-Sleep -Seconds 4
+            $btn2 = Find-GreenButton $rect
+            if (-not $btn2) {
+                Log ("RESULT {0}: OK clicked signin card (button gone)" -f $a.name)
+                $results += ($a.name + ": OK [card]")
+                if (-not $Only) {
+                    Set-Content -Path $appStamp -Value $Today -Encoding UTF8
+                    Log ("stamp {0}: {1} recorded" -f $a.name, $Today)
+                }
+            } else {
+                Log ("RESULT {0}: CLICKED [card] UNVERIFIED (button still there)" -f $a.name)
+                $results += ($a.name + ": UNVERIFIED [card]")
+                Log ("stamp {0}: NOT set, a later trigger will retry" -f $a.name)
+            }
+        } else {
+            Log ("RESULT {0}: NOTFOUND (no green signin button in card area)" -f $a.name)
+            $results += ($a.name + ": NOTFOUND [card]")
+            # No stamp: the card only appears in user-launched instances, so a
+            # later trigger (logon / 10:05) should re-check instead of locking
+            # the day as handled.
+            Log ("stamp {0}: NOT set (clickcard app, will re-check)" -f $a.name)
+        }
+        continue
+    }
+
     if ($procs.Count -gt 0) {
         if (-not (Test-CdpPort $port)) {
+            if ($Passive) {
+                Log ("SKIP {0}: passive watch, app running without debug port (not a clickcard app)" -f $a.name)
+                $results += ("SKIP  " + $a.name + " (passive, no debug port)")
+                continue
+            }
             Log ("SKIP {0}: already running without debug port (close it, the tool will start it next time)" -f $a.name)
             $results += ("SKIP  " + $a.name + " (already running)")
             continue
@@ -91,9 +285,13 @@ foreach ($a in $Cfg.apps) {
         }
         # Tauri/WebView2 apps ignore the --remote-debugging-port command line
         # switch; the loader env var must be set BEFORE process creation so the
-        # spawned WebView2 child inherits it.
+        # spawned WebView2 child inherits it. WorkingDirectory is REQUIRED:
+        # without it Tuanjie only starts the pet windows and never opens the
+        # main window (where the signin card lives).
         if ($a.webview2) { $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port={0}" -f $port }
-        Start-Process -FilePath $a.exe -ArgumentList ("--remote-debugging-port={0}" -f $port) -ErrorAction SilentlyContinue | Out-Null
+        $wd = Split-Path -Parent $a.exe
+        if ($wd) { Start-Process -FilePath $a.exe -ArgumentList ("--remote-debugging-port={0}" -f $port) -WorkingDirectory $wd -ErrorAction SilentlyContinue | Out-Null }
+        else { Start-Process -FilePath $a.exe -ArgumentList ("--remote-debugging-port={0}" -f $port) -ErrorAction SilentlyContinue | Out-Null }
         $started = $true
         Log ("START {0} (debug port {1})" -f $a.name, $port)
     }
@@ -137,7 +335,8 @@ foreach ($a in $Cfg.apps) {
         # own instance may close later), FAIL (transient) or UNVERIFIED (want
         # a re-run to verify the claim landed).
         if (-not $Only) {
-            if ($out -match '\bOK\b|ALREADY|NOTFOUND') {
+            $concl = ($out -match '\bOK\b|ALREADY') -or (($out -match 'NOTFOUND') -and -not $a.clickcard)
+            if ($concl) {
                 Set-Content -Path $appStamp -Value $Today -Encoding UTF8
                 Log ("stamp {0}: {1} recorded" -f $a.name, $Today)
             } else {
