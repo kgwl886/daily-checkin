@@ -133,9 +133,13 @@ function Find-GreenButton($rect) {
     # pixels are read even when other windows cover it. The old
     # CopyFromScreen grabbed whatever was topmost on screen, so any window
     # overlapping the card area produced false NOTFOUNDs all day.
-    # Thresholds unchanged: green runs of 100-340 physical px, vertical
-    # green extent <= 80 (excludes the big upgrade-plan button), bottom-most
-    # candidate wins. Returns SCREEN coords or $null.
+    # Detection is GAP-TOLERANT: the white label text splits the button's
+    # green fill into short pieces, so contiguous-run matching never fired
+    # on a real card. Per row we collect all green pixels, merge segments
+    # across gaps <= 60px, and accept spans of 80-360 px. The vertical check
+    # runs near the span's LEFT edge where the label text never reaches;
+    # the wide upgrade-plan button fails the width/height limits.
+    # Returns SCREEN coords or $null.
     try { Add-Type -AssemblyName System.Drawing } catch {}
     if (-not $script:cardHwnd -or $script:cardHwnd -eq [IntPtr]::Zero) { return $null }
     if ([WinCard]::IsIconic($script:cardHwnd)) { return $null }  # minimized: capture would be stale
@@ -148,37 +152,51 @@ function Find-GreenButton($rect) {
     $g.ReleaseHdc($hdc)
     $g.Dispose()
     if (-not $ok) { $bmp.Dispose(); return $null }
+    # Tuanjie's claim button is TEAL rgb(41,163,131) - G-B is only ~32, so
+    # the old (G-B)>40 threshold never matched a real button. 20 is enough
+    # to keep grays out (grays have G-R ~ 0, filtered by the R test).
     $mTop = 320; $mRight = [Math]::Min(520, $w); $mBottom = 30
     $sy = $wh - $mTop          # scan region start, window-relative
     $sh = $mTop - $mBottom
     $cands = @()
     for ($yy = 0; $yy -lt $sh; $yy += 2) {
-        $run = 0; $sx = 0
+        # collect green pixel x-positions on this row
+        $xs = New-Object System.Collections.Generic.List[int]
         for ($xx = 0; $xx -lt $mRight; $xx++) {
             $p = $bmp.GetPixel($xx, $sy + $yy)
-            $isG = ($p.G -gt 130) -and (($p.G - $p.R) -gt 50) -and (($p.G - $p.B) -gt 40)
-            if ($isG) { if ($run -eq 0) { $sx = $xx }; $run++ }
-            else {
-                if ($run -ge 100 -and $run -le 340) {
-                    $cx = $sx + [int]($run / 2)
-                    # vertical green extent at the run center
-                    $v = 0
-                    for ($v2 = $yy; $v2 -lt $sh; $v2++) {
-                        $p2 = $bmp.GetPixel($cx, $sy + $v2)
-                        $g2 = ($p2.G -gt 130) -and (($p2.G - $p2.R) -gt 50) -and (($p2.G - $p2.B) -gt 40)
-                        if ($g2) { $v++ } else { break }
-                    }
-                    for ($v2 = $yy - 1; $v2 -ge 0; $v2--) {
-                        $p2 = $bmp.GetPixel($cx, $sy + $v2)
-                        $g2 = ($p2.G -gt 130) -and (($p2.G - $p2.R) -gt 50) -and (($p2.G - $p2.B) -gt 40)
-                        if ($g2) { $v++ } else { break }
-                    }
-                    if ($v -le 80) { $cands += @{ x = $rect.L + $cx; y = $rect.T + $sy + $yy; w = $run; v = $v } }
-                }
-                $run = 0
-            }
+            if (($p.G -gt 130) -and (($p.G - $p.R) -gt 50) -and (($p.G - $p.B) -gt 20)) { $xs.Add($xx) }
         }
-        if ($run -ge 100 -and $run -le 340) { $cands += @{ x = $rect.L + $sx + [int]($run / 2); y = $rect.T + $sy + $yy; w = $run; v = -1 } }
+        if ($xs.Count -lt 40) { continue }
+        # merge into segments across gaps <= 60px (the label text strokes)
+        $segs = New-Object System.Collections.Generic.List[object]
+        $s0 = $xs[0]; $prev = $xs[0]
+        for ($i = 1; $i -lt $xs.Count; $i++) {
+            if ($xs[$i] - $prev -le 60) { $prev = $xs[$i] }
+            else { $segs.Add(@{ a = $s0; b = $prev }); $s0 = $xs[$i]; $prev = $xs[$i] }
+        }
+        $segs.Add(@{ a = $s0; b = $prev })
+        $seg = $null
+        foreach ($s in $segs) { if (-not $seg -or ($s.b - $s.a) -gt ($seg.b - $seg.a)) { $seg = $s } }
+        $sw = $seg.b - $seg.a + 1
+        if ($sw -ge 80 -and $sw -le 360) {
+            $cx = [int](($seg.a + $seg.b) / 2)
+            # vertical green extent near the LEFT edge (label text never
+            # reaches there); allow small gaps for rounded corners
+            $vcx = $seg.a + [Math]::Min(8, [Math]::Max(2, [int]($sw / 8)))
+            $v = 0; $gap = 0
+            for ($v2 = $yy; $v2 -lt $sh; $v2++) {
+                $p2 = $bmp.GetPixel($vcx, $sy + $v2)
+                if (($p2.G -gt 130) -and (($p2.G - $p2.R) -gt 50) -and (($p2.G - $p2.B) -gt 20)) { $v++; $gap = 0 }
+                else { $gap++; if ($gap -gt 6) { break } }
+            }
+            $gap = 0
+            for ($v2 = $yy - 2; $v2 -ge 0; $v2--) {
+                $p2 = $bmp.GetPixel($vcx, $sy + $v2)
+                if (($p2.G -gt 130) -and (($p2.G - $p2.R) -gt 50) -and (($p2.G - $p2.B) -gt 20)) { $v++; $gap = 0 }
+                else { $gap++; if ($gap -gt 6) { break } }
+            }
+            if ($v -le 100) { $cands += @{ x = $rect.L + $cx; y = $rect.T + $sy + $yy; w = $sw; v = $v } }
+        }
     }
     $bmp.Dispose()
     # bottom-most candidate wins
