@@ -121,6 +121,9 @@ Start-ScheduledTask -TaskName DailyCheckin
 ```
 
 - `retries`：一次没找到按钮时，每隔 5 秒重试一次（IDE 面板加载慢时有用）。
+- `uia`：走 UIAutomation，在**用户开着的实例**里按按钮名（actions 精确匹配）点击并
+  复验。适用于弹窗只在用户实例渲染、调试口实例被屏蔽的应用（Trae）。此类应用
+  NOTFOUND 不盖章，巡查任务会持续重试。
 - `notfoundRecheck`：弹窗型应用当天 NOTFOUND 时不立即盖章收尾，而是记为「待复核」，
   10 分钟巡查任务会在当天自动补开应用重试这么多次（开机网络没就绪、弹窗延迟下发时
   兜底），用完次数才锁定当天。给 0 或不配则保持旧行为（NOTFOUND 直接盖章）。

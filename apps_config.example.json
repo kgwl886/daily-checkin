@@ -1,17 +1,17 @@
 {
-  "comment": "每日签到/领积分配置模板。直接运行 detect_apps.ps1（或 install.ps1）即可自动识别本机已安装的客户端并生成 apps_config.json，无需手工复制本文件。字段说明：actions=要点击的按钮文字（先精确后模糊）；done=出现即视为完成；openers=先点开的入口文字；refreshAt=每日刷新时间(HH:mm)，此前跳过；retries=NOTFOUND 时每 5 秒重试次数；notfoundRecheck=当天 NOTFOUND 后允许巡查任务补开应用重试的次数（弹窗型应用建议 2）；keepRunning=false 时工具自己启动的客户端签到后会被关掉；webview2=true 的应用（Tauri/WebView2）通过环境变量注入调试端口；bubble=true 走 closed-shadow 气泡专用流程；clickcard=true 走坐标点卡流程（不重启用户实例）。",
+  "comment": "每日签到/领积分配置模板。直接运行 detect_apps.ps1（或 install.ps1）即可自动识别本机已安装的客户端并生成 apps_config.json，无需手工复制本文件。字段说明：actions=要点击的按钮文字（先精确后模糊）；done=出现即视为完成；openers=先点开的入口文字；refreshAt=每日刷新时间(HH:mm)，此前跳过；retries=NOTFOUND 时每 5 秒重试次数；notfoundRecheck=当天 NOTFOUND 后允许巡查任务补开应用重试的次数（弹窗型应用建议 2）；uia=true 走 UIAutomation 按按钮名在你开着的实例里点击（调试实例弹窗被屏蔽的应用用这个，如 Trae）；keepRunning=false 时工具自己启动的客户端签到后会被关掉；webview2=true 的应用（Tauri/WebView2）通过环境变量注入调试端口；bubble=true 走 closed-shadow 气泡专用流程；clickcard=true 走坐标点卡流程（不重启用户实例）。",
   "apps": [
     {
       "name": "Trae CN",
       "enabled": true,
-      "note": "每日签到=启动后自动弹出的活动弹窗（服务端下发「签到」按钮），点击后变「已签到」；没弹窗时 NOTFOUND 属正常（当天已签或无活动）",
+      "note": "每日签到=启动后自动弹出的活动弹窗（服务端下发「签到」按钮）。新版把弹窗屏蔽了带调试口的实例（CDP 扫不到）→ uia=true 走 UIAutomation：直接在你开着的实例里按按钮名「签到」点击，无需调试口；工具启动的实例仅作 CDP 兜底，NOTFOUND 不盖章",
       "process": "Trae CN",
       "exe": "",
       "port": 9410,
       "waitSeconds": 60,
       "retries": 8,
-      "notfoundRecheck": 2,
       "keepRunning": false,
+      "uia": true,
       "openers": [],
       "actions": ["签到", "立即签到", "签到领积分", "领取积分", "立即领取", "领取", "Check In"],
       "done": ["已签到", "今日已签到", "签到成功", "领取成功", "明天再来", "该设备今日已参与签到", "Check-in complete"]

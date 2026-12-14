@@ -85,6 +85,8 @@ public class WinCard {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
 }
 "@
 }
@@ -92,6 +94,7 @@ public class WinCard {
 function Get-CardWindowRect([string]$procName) {
     [WinCard]::SetProcessDPIAware() | Out-Null
     $script:cardRect = $null
+    $script:cardHwnd = [IntPtr]::Zero
     $bestArea = 0
     $cb = {
         param($h, $l)
@@ -112,6 +115,7 @@ function Get-CardWindowRect([string]$procName) {
                         if ($w -ge 600 -and $ht -ge 400 -and ($w * $ht) -gt $bestArea) {
                             $bestArea = $w * $ht
                             $script:cardRect = @{ L = $r.L; T = $r.T; R = $r.R; B = $r.B }
+                            $script:cardHwnd = $h
                         }
                     }
                 }
@@ -125,49 +129,56 @@ function Get-CardWindowRect([string]$procName) {
 
 function Find-GreenButton($rect) {
     # Scan the window bottom-left corner for the signin claim button.
-    # The card also overlaps the green "upgrade plan" sidebar button, so a
-    # bare green hit is not enough: the claim button is ~130 logical px wide
-    # and ~32 tall, while the upgrade button is ~190 wide and ~60 tall.
-    # We accept horizontal green runs of 100-340 physical px whose VERTICAL
-    # green extent at the run center is <= 80 physical px, preferring the
-    # bottom-most candidate. Returns screen coords or $null.
+    # Capture uses PrintWindow (PW_RENDERFULLCONTENT): the window's OWN
+    # pixels are read even when other windows cover it. The old
+    # CopyFromScreen grabbed whatever was topmost on screen, so any window
+    # overlapping the card area produced false NOTFOUNDs all day.
+    # Thresholds unchanged: green runs of 100-340 physical px, vertical
+    # green extent <= 80 (excludes the big upgrade-plan button), bottom-most
+    # candidate wins. Returns SCREEN coords or $null.
     try { Add-Type -AssemblyName System.Drawing } catch {}
-    $mTop = 320; $mRight = [Math]::Min(520, $rect.R - $rect.L); $mBottom = 30
-    $x0 = $rect.L; $y0 = $rect.B - $mTop
-    $w = $mRight; $h = $mTop - $mBottom
-    if ($w -le 0 -or $h -le 0) { return $null }
-    $bmp = New-Object System.Drawing.Bitmap($w, $h)
+    if (-not $script:cardHwnd -or $script:cardHwnd -eq [IntPtr]::Zero) { return $null }
+    if ([WinCard]::IsIconic($script:cardHwnd)) { return $null }  # minimized: capture would be stale
+    $w = $rect.R - $rect.L; $wh = $rect.B - $rect.T
+    if ($w -le 0 -or $wh -le 0) { return $null }
+    $bmp = New-Object System.Drawing.Bitmap($w, $wh)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($x0, $y0, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+    $hdc = $g.GetHdc()
+    $ok = [WinCard]::PrintWindow($script:cardHwnd, $hdc, 2)
+    $g.ReleaseHdc($hdc)
     $g.Dispose()
+    if (-not $ok) { $bmp.Dispose(); return $null }
+    $mTop = 320; $mRight = [Math]::Min(520, $w); $mBottom = 30
+    $sy = $wh - $mTop          # scan region start, window-relative
+    $sh = $mTop - $mBottom
     $cands = @()
-    for ($yy = 0; $yy -lt $h; $yy += 2) {
+    for ($yy = 0; $yy -lt $sh; $yy += 2) {
         $run = 0; $sx = 0
-        for ($xx = 0; $xx -lt $w; $xx++) {
-            $p = $bmp.GetPixel($xx, $yy)
+        for ($xx = 0; $xx -lt $mRight; $xx++) {
+            $p = $bmp.GetPixel($xx, $sy + $yy)
             $isG = ($p.G -gt 130) -and (($p.G - $p.R) -gt 50) -and (($p.G - $p.B) -gt 40)
             if ($isG) { if ($run -eq 0) { $sx = $xx }; $run++ }
             else {
                 if ($run -ge 100 -and $run -le 340) {
                     $cx = $sx + [int]($run / 2)
-                    # vertical extent at the run center
+                    # vertical green extent at the run center
                     $v = 0
-                    for ($v2 = $yy; $v2 -lt $h; $v2++) {
-                        $p2 = $bmp.GetPixel($cx, $v2)
+                    for ($v2 = $yy; $v2 -lt $sh; $v2++) {
+                        $p2 = $bmp.GetPixel($cx, $sy + $v2)
                         $g2 = ($p2.G -gt 130) -and (($p2.G - $p2.R) -gt 50) -and (($p2.G - $p2.B) -gt 40)
                         if ($g2) { $v++ } else { break }
                     }
                     for ($v2 = $yy - 1; $v2 -ge 0; $v2--) {
-                        $p2 = $bmp.GetPixel($cx, $v2)
+                        $p2 = $bmp.GetPixel($cx, $sy + $v2)
                         $g2 = ($p2.G -gt 130) -and (($p2.G - $p2.R) -gt 50) -and (($p2.G - $p2.B) -gt 40)
                         if ($g2) { $v++ } else { break }
                     }
-                    if ($v -le 80) { $cands += @{ x = $x0 + $cx; y = $y0 + $yy; w = $run; v = $v } }
+                    if ($v -le 80) { $cands += @{ x = $rect.L + $cx; y = $rect.T + $sy + $yy; w = $run; v = $v } }
                 }
                 $run = 0
             }
         }
-        if ($run -ge 100 -and $run -le 340) { $cands += @{ x = $x0 + $sx + [int]($run / 2); y = $y0 + $yy; w = $run; v = -1 } }
+        if ($run -ge 100 -and $run -le 340) { $cands += @{ x = $rect.L + $sx + [int]($run / 2); y = $rect.T + $sy + $yy; w = $run; v = -1 } }
     }
     $bmp.Dispose()
     # bottom-most candidate wins
@@ -204,6 +215,82 @@ function Invoke-CardClick($hwndRect, $x, $y) {
     [WinCard]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)       # LEFTDOWN
     Start-Sleep -Milliseconds 60
     [WinCard]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)       # LEFTUP
+}
+
+function Invoke-UiaSignin($a) {
+    # UIAutomation click path for popup apps whose card never renders in
+    # debug-launched instances (Trae suppresses the GTM popup when started
+    # with --remote-debugging-port, so the CDP route never sees it). UIA
+    # finds the real button by name inside the USER's own window: no debug
+    # port, no pixel guessing, works while the window is covered.
+    # Returns 'OK' / 'ALREADY' / 'UNVERIFIED' / 'NOTFOUND'.
+    try { Add-Type -AssemblyName UIAutomationClient } catch {}
+    try { Add-Type -AssemblyName UIAutomationTypes } catch {}
+    $acts = @($a.actions | Where-Object { $_ })
+    $dones = @($a.done | Where-Object { $_ })
+    if (-not $acts.Count) { return 'NOTFOUND' }
+
+    $pidSet = @{}
+    foreach ($p in (Get-Process -Name $a.process -ErrorAction SilentlyContinue)) { $pidSet[$p.Id] = $true }
+    if ($pidSet.Count -eq 0) { return 'NOTFOUND' }
+
+    # Collect visible top-level windows of the app. Callback must stay
+    # lightweight (no cmdlets) or enumeration silently breaks.
+    $script:uiaHwnds = @()
+    $cb = {
+        param($h, $l)
+        $wpid = 0
+        [WinCard]::GetWindowThreadProcessId($h, [ref]$wpid) | Out-Null
+        if ($pidSet.ContainsKey([int]$wpid) -and [WinCard]::IsWindowVisible($h)) {
+            $script:uiaHwnds += $h
+        }
+        return $true
+    }
+    [WinCard]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
+    if ($script:uiaHwnds.Count -eq 0) { return 'NOTFOUND' }
+
+    $btnType = [System.Windows.Automation.ControlType]::Button
+    $btnCond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $btnType)
+
+    $findHit = {
+        param($wantExact, $wantLike)
+        # scans every app window; returns @{ el; name } for the first button
+        # whose name equals one of $wantExact, or contains one of $wantLike
+        foreach ($h in $script:uiaHwnds) {
+            try { $el = [System.Windows.Automation.AutomationElement]::FromHandle($h) } catch { continue }
+            $btns = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+            foreach ($b in $btns) {
+                $nm = ''
+                try { $nm = $b.Current.Name } catch { continue }
+                if (-not $nm) { continue }
+                if ($wantExact -contains $nm) { return @{ el = $b; name = $nm } }
+                foreach ($d in $wantLike) { if ($nm -like "*$d*") { return @{ el = $b; name = $nm } } }
+            }
+        }
+        return $null
+    }
+
+    # already-claimed state: a button whose name contains any done text
+    $hit = & $findHit $acts $dones
+    if ($hit -and ($dones | Where-Object { $hit.name -like "*$_" })) {
+        return 'ALREADY'
+    }
+    if (-not $hit) { return 'NOTFOUND' }
+
+    Log ("UIA {0}: clicking button '{1}'" -f $a.name, $hit.name)
+    try {
+        ($hit.el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)).Invoke()
+    } catch {
+        return 'UNVERIFIED'
+    }
+    Start-Sleep -Seconds 4
+
+    # verify: claim button gone (popup dismissed) or a done-state button
+    $hit2 = & $findHit $acts $dones
+    if (-not $hit2) { return 'OK' }
+    if ($dones | Where-Object { $hit2.name -like "*$_" }) { return 'OK' }
+    return 'UNVERIFIED'
 }
 
 foreach ($a in $Cfg.apps) {
@@ -287,12 +374,32 @@ foreach ($a in $Cfg.apps) {
                 Log ("stamp {0}: NOT set, a later trigger will retry" -f $a.name)
             }
         } else {
-            Log ("RESULT {0}: NOTFOUND (no green signin button in card area)" -f $a.name)
+            if (-not $rect) {
+                Log ("RESULT {0}: NOTFOUND (main window not open - the card only exists while the user's window is up)" -f $a.name)
+            } else {
+                Log ("RESULT {0}: NOTFOUND (no green signin button in card area)" -f $a.name)
+            }
             $results += ($a.name + ": NOTFOUND [card]")
             # No stamp: the card only appears in user-launched instances, so a
             # later trigger (logon / 10:05) should re-check instead of locking
             # the day as handled.
             Log ("stamp {0}: NOT set (clickcard app, will re-check)" -f $a.name)
+        }
+        continue
+    }
+
+    # ── UIA click path: popup apps whose card never renders in debug
+    #    instances (Trae). Clicks the real button inside the user's own
+    #    running window, no debug port involved. ──
+    if ($a.uia -and $procs.Count -gt 0 -and -not (Test-CdpPort $port)) {
+        $uiaVerdict = Invoke-UiaSignin $a
+        Log ("RESULT {0}: {1} [uia]" -f $a.name, $uiaVerdict)
+        $results += ($a.name + ": " + $uiaVerdict + " [uia]")
+        if (($uiaVerdict -eq 'OK' -or $uiaVerdict -eq 'ALREADY') -and -not $Only) {
+            Set-Content -Path $appStamp -Value $Today -Encoding UTF8
+            Log ("stamp {0}: {1} recorded" -f $a.name, $Today)
+        } else {
+            Log ("stamp {0}: NOT set (uia, will re-check)" -f $a.name)
         }
         continue
     }
@@ -371,7 +478,10 @@ foreach ($a in $Cfg.apps) {
         # after boot) before the day is locked as handled.
         if (-not $Only) {
             $isNF = $out -match 'NOTFOUND'
-            $concl = ($out -match '\bOK\b|ALREADY') -or ($isNF -and -not $a.clickcard)
+            # NOTFOUND locks the day only for apps whose popup reliably shows
+            # in tool-launched instances. clickcard/uia apps render their card
+            # only in user-opened windows, so their NOTFOUND must not stamp.
+            $concl = ($out -match '\bOK\b|ALREADY') -or ($isNF -and (-not $a.clickcard) -and (-not $a.uia))
             if ($concl) {
                 $maxRe = 0
                 if ($a.notfoundRecheck) { $maxRe = [int]$a.notfoundRecheck }
