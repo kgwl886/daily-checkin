@@ -32,6 +32,39 @@ function Test-CdpPort([int]$p) {
 # An app with "refreshAt" set is skipped entirely before that time, because
 # before the refresh its UI still shows YESTERDAY's claimed state, which the
 # engine would misread as ALREADY (this cost us Qoder's credits on 2026-11-30).
+# Decode native (node) stdout as UTF-8: cdp.js prints UTF-8 button labels;
+# with the default GBK codepage they were logged as mojibake (绔嬪嵆棰嗗彇).
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+
+# Cross-process single-run lock: the watch task (every 10 min), the logon
+# task and a manual run can overlap - two concurrent passes then fight over
+# the same debug instance and the CDP fetches fail (ERR fetch failed). A
+# simple pid-file lock serializes them; a stale lock (owner pid gone) is
+# taken over so a crashed pass can never wedge the tool for good.
+$LockFile = Join-Path $LogDir '_run.lock'
+$lockHeld = $false
+for ($li = 0; $li -lt 90; $li++) {
+    try {
+        $ownerAlive = $false
+        if (Test-Path $LockFile) {
+            $lockTxt = (Get-Content $LockFile -Raw -ErrorAction SilentlyContinue)
+            if ($lockTxt -match '(\d+)') {
+                $ownerAlive = $null -ne (Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue)
+            }
+        }
+        if (-not $ownerAlive) {
+            Set-Content -Path $LockFile -Value "$PID $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))" -Encoding ASCII
+            $lockHeld = $true
+            break
+        }
+    } catch { Start-Sleep -Milliseconds 500 }
+    Start-Sleep -Seconds 1
+}
+if (-not $lockHeld) {
+    Log 'SKIP: another checkin run is in progress (waited 90s), exiting'
+    exit 0
+}
+
 $Today = Get-Date -Format 'yyyy-MM-dd'
 
 $Node = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
@@ -311,6 +344,228 @@ function Invoke-UiaSignin($a) {
     return 'UNVERIFIED'
 }
 
+# ──────────────────────────────────────────────
+#  Panel click path (Trae credits center). The claim button does NOT live
+#  in the GTM popup (suppressed for debug-launched instances AND consumed
+#  by the morning launch before the user ever opens the IDE) - it sits in
+#  a dropdown panel anchored under the title-bar credits entry icon and is
+#  ALWAYS available on the user's own instance. UIA is useless here (Trae
+#  ships with renderer accessibility fully disabled: the whole web tree
+#  collapses to ~13 framework elements no matter what flags we pass), so
+#  this path is screen-grab + pixel detection + coordinate click:
+#    1. foreground the user's window (ALT trick, same as clickcard)
+#    2. white-button visible -> panel already open, click it directly
+#    3. otherwise click the green credits entry icon, wait, re-scan
+#    4. click the white button, then verify via pixel diff on its region
+#  Any failure returns NOTFOUND/UNVERIFIED and the stamp is NOT set, so
+#  the passive watch retries later.
+# ──────────────────────────────────────────────
+function Find-PanelButton($rect) {
+    # Scan the top-right dropdown area for the WHITE solid claim button
+    # (white fill >200, dark label text). Row-level: per row merge white
+    # runs across gaps <= 60 (text strokes are dark), wide rows (>=120px)
+    # aggregate into blocks >= 10 rows tall. Returns screen coords + bbox.
+    try { Add-Type -AssemblyName System.Drawing } catch {}
+    $w = $rect.R - $rect.L; $wh = $rect.B - $rect.T
+    if ($w -le 0 -or $wh -le 0) { return $null }
+    $bmp = New-Object System.Drawing.Bitmap($w, $wh)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($rect.L, $rect.T, 0, 0, (New-Object System.Drawing.Size($w, $wh)))
+    $g.Dispose()
+    $x0 = [Math]::Max(0, $w - 620); $x1 = $w - 30
+    $y0 = 150; $y1 = [Math]::Min(430, $wh - 10)
+    $blocks = @(); $blk = $null
+    for ($y = $y0; $y -lt $y1; $y++) {
+        $xs = New-Object System.Collections.Generic.List[int]
+        for ($x = $x0; $x -lt $x1; $x++) {
+            $p = $bmp.GetPixel($x, $y)
+            $m = [Math]::Min($p.R, [Math]::Min($p.G, $p.B))
+            if ($m -gt 200) { $xs.Add($x) }
+        }
+        if ($xs.Count -eq 0) { $blk = $null; continue }
+        $bestA = -1; $bestB = -1
+        $sa = $xs[0]; $prev = $xs[0]
+        for ($i = 1; $i -lt $xs.Count; $i++) {
+            if ($xs[$i] - $prev -le 60) { $prev = $xs[$i] }
+            else {
+                if (($prev - $sa) -gt ($bestB - $bestA)) { $bestA = $sa; $bestB = $prev }
+                $sa = $xs[$i]; $prev = $xs[$i]
+            }
+        }
+        if (($prev - $sa) -gt ($bestB - $bestA)) { $bestA = $sa; $bestB = $prev }
+        $bw = $bestB - $bestA + 1
+        if ($bw -ge 120) {
+            if ($blk -and ($y - $blk.lastY) -le 8) {
+                $blk.lastY = $y; $blk.a = [Math]::Min($blk.a, $bestA); $blk.b = [Math]::Max($blk.b, $bestB); $blk.rows++
+            } else {
+                $blk = @{ topY = $y; lastY = $y; a = $bestA; b = $bestB; rows = 1 }
+                $blocks += $blk
+            }
+        } else { $blk = $null }
+    }
+    $bmp.Dispose()
+    foreach ($b2 in $blocks) {
+        if ($b2.rows -ge 10) {
+            return @{
+                x = $rect.L + [int](($b2.a + $b2.b) / 2)
+                y = $rect.T + [int](($b2.topY + $b2.lastY) / 2)
+                a = $rect.L + $b2.a; b = $rect.L + $b2.b
+                top = $rect.T + $b2.topY; bot = $rect.T + $b2.lastY
+            }
+        }
+    }
+    return $null
+}
+
+function Find-EntryIcon($rect) {
+    # The credits entry sits in the title bar's right side: a small GREEN
+    # cluster (~96x34 at y 14-48 on 2163x1350). Tiny badges (online dots)
+    # are filtered out by requiring per-row green runs >= 20 px.
+    try { Add-Type -AssemblyName System.Drawing } catch {}
+    $w = $rect.R - $rect.L; $wh = $rect.B - $rect.T
+    if ($w -le 0 -or $wh -le 0) { return $null }
+    $bmp = New-Object System.Drawing.Bitmap($w, $wh)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($rect.L, $rect.T, 0, 0, (New-Object System.Drawing.Size($w, $wh)))
+    $g.Dispose()
+    $x0 = [Math]::Max(0, $w - 500); $x1 = $w - 60
+    $y0 = 8; $y1 = [Math]::Min(70, $wh - 5)
+    $n = 0; $minx = $w; $maxx = -1; $miny = $wh; $maxy = -1
+    for ($y = $y0; $y -lt $y1; $y++) {
+        $xs = New-Object System.Collections.Generic.List[int]
+        for ($x = $x0; $x -lt $x1; $x++) {
+            $p = $bmp.GetPixel($x, $y)
+            if (($p.G -gt 80) -and (($p.G - $p.R) -gt 40) -and (($p.G - $p.B) -gt 30)) { $xs.Add($x) }
+        }
+        if ($xs.Count -eq 0) { continue }
+        # merge runs across gaps <= 40, keep runs >= 20 px
+        $segs = New-Object System.Collections.Generic.List[object]
+        $s0 = $xs[0]; $prev = $xs[0]
+        for ($i = 1; $i -lt $xs.Count; $i++) {
+            if ($xs[$i] - $prev -le 40) { $prev = $xs[$i] }
+            else { $segs.Add(@{ a = $s0; b = $prev }); $s0 = $xs[$i]; $prev = $xs[$i] }
+        }
+        $segs.Add(@{ a = $s0; b = $prev })
+        foreach ($s in $segs) {
+            if (($s.b - $s.a + 1) -lt 20) { continue }
+            for ($x = $s.a; $x -le $s.b; $x++) {
+                $n++
+                if ($x -lt $minx) { $minx = $x }; if ($x -gt $maxx) { $maxx = $x }
+                if ($y -lt $miny) { $miny = $y }; if ($y -gt $maxy) { $maxy = $y }
+            }
+        }
+    }
+    $bmp.Dispose()
+    if ($n -lt 60 -or $maxx -lt 0) { return $null }
+    if (($maxx - $minx) -lt 40) { return $null }
+    return @{
+        x = $rect.L + [int](($minx + $maxx) / 2)
+        y = $rect.T + [int](($miny + $maxy) / 2)
+    }
+}
+
+function Invoke-PanelSignin($a) {
+    # Returns 'OK' / 'UNVERIFIED' / 'NOTFOUND'.
+    if (-not ('WinCard' -as [type])) { return 'NOTFOUND' }
+    [WinCard]::SetProcessDPIAware() | Out-Null
+    $script:panelBest = 0; $script:panelRect = $null; $script:panelHwnd = [IntPtr]::Zero
+    $script:panelPids = @{}
+    foreach ($p in (Get-Process -Name $a.process -ErrorAction SilentlyContinue)) { $script:panelPids[$p.Id] = $true }
+    if ($script:panelPids.Count -eq 0) { return 'NOTFOUND' }
+    $script:panelTitle = if ($a.winTitle) { $a.winTitle } else { $a.process }
+    # lightweight callback only (no cmdlets) or enumeration silently breaks
+    $cb = {
+        param($h, $l)
+        if ([WinCard]::IsWindowVisible($h)) {
+            $wpid = 0
+            [WinCard]::GetWindowThreadProcessId($h, [ref]$wpid) | Out-Null
+            if ($script:panelPids.ContainsKey([int]$wpid)) {
+                $t = New-Object System.Text.StringBuilder 256
+                [WinCard]::GetWindowText($h, $t, 256) | Out-Null
+                if ($t.ToString() -match $script:panelTitle) {
+                    $r = New-Object WinCard+RECT
+                    [WinCard]::GetWindowRect($h, [ref]$r) | Out-Null
+                    $area = ($r.R - $r.L) * ($r.B - $r.T)
+                    if (($r.R - $r.L) -ge 600 -and ($r.B - $r.T) -ge 400 -and $area -gt $script:panelBest) {
+                        $script:panelBest = $area
+                        $script:panelRect = @{ L = $r.L; T = $r.T; R = $r.R; B = $r.B }
+                        $script:panelHwnd = $h
+                    }
+                }
+            }
+        }
+        return $true
+    }
+    [WinCard]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
+    if (-not $script:panelRect) { return 'NOTFOUND' }
+    if ([WinCard]::IsIconic($script:panelHwnd)) { return 'NOTFOUND' }
+
+    # foreground via the ALT trick (bypasses focus restrictions; doing it
+    # BEFORE any panel interaction means a dropdown never loses focus to us)
+    [WinCard]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+    [WinCard]::SetForegroundWindow($script:panelHwnd) | Out-Null
+    [WinCard]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 800
+
+    $rect = $script:panelRect
+    $btn = Find-PanelButton $rect
+    if (-not $btn) {
+        $icon = Find-EntryIcon $rect
+        if ($icon) {
+            Log ("PANEL {0}: opening credits entry at ({1},{2})" -f $a.name, $icon.x, $icon.y)
+            [WinCard]::SetCursorPos([int]$icon.x, [int]$icon.y) | Out-Null
+            Start-Sleep -Milliseconds 150
+            [WinCard]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 60
+            [WinCard]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 2500
+            $btn = Find-PanelButton $rect
+        }
+    }
+    if (-not $btn) { return 'NOTFOUND' }
+    Log ("PANEL {0}: white claim button at ({1},{2})" -f $a.name, $btn.x, $btn.y)
+
+    # remember pre-click pixels of the button region for the diff check
+    try { Add-Type -AssemblyName System.Drawing } catch {}
+    $rw = $btn.b - $btn.a; $rh = $btn.bot - $btn.top
+    if ($rw -le 0 -or $rh -le 0) { return 'NOTFOUND' }
+    $pre = New-Object System.Drawing.Bitmap($rw, $rh)
+    $gpre = [System.Drawing.Graphics]::FromImage($pre)
+    $gpre.CopyFromScreen($btn.a, $btn.top, 0, 0, (New-Object System.Drawing.Size($rw, $rh)))
+    $gpre.Dispose()
+
+    [WinCard]::SetCursorPos([int]$btn.x, [int]$btn.y) | Out-Null
+    Start-Sleep -Milliseconds 150
+    [WinCard]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 60
+    [WinCard]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Seconds 4
+
+    $post = New-Object System.Drawing.Bitmap($rw, $rh)
+    $gpost = [System.Drawing.Graphics]::FromImage($post)
+    $gpost.CopyFromScreen($btn.a, $btn.top, 0, 0, (New-Object System.Drawing.Size($rw, $rh)))
+    $gpost.Dispose()
+    $changed = 0; $total = 0
+    for ($yy = 0; $yy -lt $rh; $yy += 3) {
+        for ($xx = 0; $xx -lt $rw; $xx += 3) {
+            $pa = $pre.GetPixel($xx, $yy); $pb = $post.GetPixel($xx, $yy)
+            $total++
+            $d = [Math]::Abs($pa.R - $pb.R) + [Math]::Abs($pa.G - $pb.G) + [Math]::Abs($pa.B - $pb.B)
+            if ($d -gt 60) { $changed++ }
+        }
+    }
+    $pre.Dispose(); $post.Dispose()
+    $btn2 = Find-PanelButton $rect
+    if (-not $btn2) {
+        Log ("PANEL {0}: button gone after click" -f $a.name)
+        return 'OK'
+    }
+    $ratio = if ($total -gt 0) { $changed / $total } else { 0 }
+    Log ("PANEL {0}: post-click diff ratio={1:P1}" -f $a.name, $ratio)
+    if ($ratio -gt 0.12) { return 'OK' }
+    return 'UNVERIFIED'
+}
+
 foreach ($a in $Cfg.apps) {
     if ($Only -and $a.name -ne $Only) { continue }
 
@@ -422,6 +677,30 @@ foreach ($a in $Cfg.apps) {
         continue
     }
 
+    # ── Panel click path (Trae credits center): the claim button is always
+    #    present in the dropdown panel on the user's own instance - no GTM
+    #    popup needed, no debug port involved. ──
+    if ($a.panel -and $procs.Count -eq 0) {
+        # Launching a debug instance is pointless for panel apps: the popup is
+        # suppressed there and the panel needs the user's real session. Skip
+        # (no stamp) so the watch picks the app up once the user opens it.
+        Log ("SKIP {0}: not running - panel apps are only handled on the user's own instance" -f $a.name)
+        $results += ("SKIP  " + $a.name + " (not running)")
+        continue
+    }
+    if ($a.panel -and $procs.Count -gt 0 -and -not (Test-CdpPort $port)) {
+        $panelVerdict = Invoke-PanelSignin $a
+        Log ("RESULT {0}: {1} [panel]" -f $a.name, $panelVerdict)
+        $results += ($a.name + ": " + $panelVerdict + " [panel]")
+        if (($panelVerdict -eq 'OK' -or $panelVerdict -eq 'ALREADY') -and -not $Only) {
+            Set-Content -Path $appStamp -Value $Today -Encoding UTF8
+            Log ("stamp {0}: {1} recorded" -f $a.name, $Today)
+        } else {
+            Log ("stamp {0}: NOT set (panel, will re-check)" -f $a.name)
+        }
+        continue
+    }
+
     if ($procs.Count -gt 0) {
         if (-not (Test-CdpPort $port)) {
             if ($Passive) {
@@ -499,7 +778,7 @@ foreach ($a in $Cfg.apps) {
             # NOTFOUND locks the day only for apps whose popup reliably shows
             # in tool-launched instances. clickcard/uia apps render their card
             # only in user-opened windows, so their NOTFOUND must not stamp.
-            $concl = ($out -match '\bOK\b|ALREADY') -or ($isNF -and (-not $a.clickcard) -and (-not $a.uia))
+            $concl = ($out -match '\bOK\b|ALREADY') -or ($isNF -and (-not $a.clickcard) -and (-not $a.uia) -and (-not $a.panel))
             if ($concl) {
                 $maxRe = 0
                 if ($a.notfoundRecheck) { $maxRe = [int]$a.notfoundRecheck }
@@ -525,3 +804,4 @@ foreach ($a in $Cfg.apps) {
 
 Log ("==== run done ====")
 Log ($results -join " | ")
+Remove-Item $LockFile -Force -ErrorAction SilentlyContinue
