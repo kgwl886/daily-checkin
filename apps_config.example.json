@@ -20,7 +20,7 @@
     {
       "name": "Tuanjie Cowork",
       "enabled": true,
-      "note": "签到=左下角每日签到卡（按钮「今日签到」，+300积分）。新版 App 只在用户正常打开的实例里渲染卡 → 走 clickcard 坐标点击（绿色按钮像素检测，不重启你的实例）；app 没开时走 CDP 兜底（NOTFOUND 不盖章，下次触发再查）。建议删除其 HKCU Run 自启项",
+      "note": "签到=左下角每日签到卡（按钮「今日签到」，+300积分）。新版 App 只在用户正常打开的实例里渲染卡 → 只在你开着 Tuanjie 时由巡查任务坐标点击（绿色按钮像素检测，不重启你的实例）；调试实例永远没有卡，启动纯浪费已停用，没开就不领（不盖章）。建议删除其 HKCU Run 自启项",
       "process": "cowork",
       "exe": "",
       "port": 9415,
@@ -51,7 +51,7 @@
     {
       "name": "豆包",
       "enabled": true,
-      "note": "每日首次登录左下角自动弹出签到/领积分入口；exe 必须指向 app\\Doubao.exe（外层 Doubao.exe 是启动器会吞参数），detect_apps.ps1 会自动修正。调试实例弹窗疑似被屏蔽 → uia=true 在你开着的豆包实例里按按钮名点击兜底；notfoundRecheck=2 当天 PENDING 补开重试",
+      "note": "每日首次登录左下角自动弹出签到/领积分入口；exe 必须指向 app\\Doubao.exe（外层 Doubao.exe 是启动器会吞参数），detect_apps.ps1 会自动修正。调试实例弹窗疑似被屏蔽（启动已停用）→ uia=true 在你开着的豆包实例里按按钮名点击",
       "process": "Doubao",
       "exe": "",
       "port": 9414,

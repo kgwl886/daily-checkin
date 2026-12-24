@@ -38,32 +38,30 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
 # Cross-process single-run lock: the watch task (every 10 min), the logon
 # task and a manual run can overlap - two concurrent passes then fight over
-# the same debug instance and the CDP fetches fail (ERR fetch failed). A
-# simple pid-file lock serializes them; a stale lock (owner pid gone) is
-# taken over so a crashed pass can never wedge the tool for good.
+# the same debug instance and the CDP fetches fail (ERR fetch failed). The
+# lock is an EXCLUSIVELY-OPENED file handle (FileShare.None): the OS releases
+# it automatically when the process dies, so no stale-lock detection is
+# needed, and the open call is atomic (no TOCTOU between exists-check and
+# create, which let two runs grab the lock in the same second).
 $LockFile = Join-Path $LogDir '_run.lock'
-$lockHeld = $false
+$LockStream = $null
 for ($li = 0; $li -lt 90; $li++) {
     try {
-        $ownerAlive = $false
-        if (Test-Path $LockFile) {
-            $lockTxt = (Get-Content $LockFile -Raw -ErrorAction SilentlyContinue)
-            if ($lockTxt -match '(\d+)') {
-                $ownerAlive = $null -ne (Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue)
-            }
-        }
-        if (-not $ownerAlive) {
-            Set-Content -Path $LockFile -Value "$PID $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))" -Encoding ASCII
-            $lockHeld = $true
-            break
-        }
-    } catch { Start-Sleep -Milliseconds 500 }
-    Start-Sleep -Seconds 1
+        $LockStream = [System.IO.File]::Open($LockFile, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        break
+    } catch { Start-Sleep -Seconds 1 }
 }
-if (-not $lockHeld) {
+if (-not $LockStream) {
     Log 'SKIP: another checkin run is in progress (waited 90s), exiting'
     exit 0
 }
+try {
+    $LockStream.SetLength(0)
+    $LockWriter = New-Object System.IO.StreamWriter($LockStream)
+    $LockWriter.Write("$PID $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))")
+    $LockWriter.Flush()
+} catch {}
+# keep $LockStream open for the whole run; the handle IS the lock
 
 $Today = Get-Date -Format 'yyyy-MM-dd'
 
@@ -497,8 +495,14 @@ function Invoke-PanelSignin($a) {
         return $true
     }
     [WinCard]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
-    if (-not $script:panelRect) { return 'NOTFOUND' }
-    if ([WinCard]::IsIconic($script:panelHwnd)) { return 'NOTFOUND' }
+    if (-not $script:panelRect) {
+        Log ("PANEL {0}: main window (title ~{1}) not found among visible top windows" -f $a.name, $script:panelTitle)
+        return 'NOTFOUND'
+    }
+    if ([WinCard]::IsIconic($script:panelHwnd)) {
+        Log ("PANEL {0}: main window is minimized, skipping" -f $a.name)
+        return 'NOTFOUND'
+    }
 
     # foreground via the ALT trick (bypasses focus restrictions; doing it
     # BEFORE any panel interaction means a dropdown never loses focus to us)
@@ -520,6 +524,11 @@ function Invoke-PanelSignin($a) {
             [WinCard]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
             Start-Sleep -Milliseconds 2500
             $btn = Find-PanelButton $rect
+            if (-not $btn) {
+                Log ("PANEL {0}: entry clicked but no white claim button appeared" -f $a.name)
+            }
+        } else {
+            Log ("PANEL {0}: no white button and no green entry icon (window covered or foreground refused)" -f $a.name)
         }
     }
     if (-not $btn) { return 'NOTFOUND' }
@@ -616,12 +625,24 @@ foreach ($a in $Cfg.apps) {
     # ── Passive watch mode: never launch anything, EXCEPT apps parked in the
     #    pending NOTFOUND re-check state (bounded by their notfoundRecheck). ──
     if ($Passive -and $procs.Count -eq 0) {
-        if ($pending -gt 0) {
+        if ($pending -gt 0 -and -not ($a.clickcard -or $a.uia -or $a.panel)) {
             Log ("RECHECK {0}: pending notfound re-check, launching" -f $a.name)
         } else {
             Log ("SKIP {0}: passive watch, app not running" -f $a.name)
             continue
         }
+    }
+
+    # ── Card/panel/UIA apps are only handled on the user's own running
+    #    instance: their card or popup NEVER renders in tool-launched debug
+    #    instances (Tuanjie card, Trae popup suppressed for debug, Doubao
+    #    popup likewise), so launching one is a heavy waste (a full Unity
+    #    editor boot for Tuanjie) that only ever yields NOTFOUND. Skip
+    #    without stamping; the watch handles the app once the user opens it. ──
+    if (($a.clickcard -or $a.uia -or $a.panel) -and $procs.Count -eq 0) {
+        Log ("SKIP {0}: not running - card/panel/uia apps are only handled on the user's own instance" -f $a.name)
+        $results += ("SKIP  " + $a.name + " (not running)")
+        continue
     }
 
     # ── Coordinate-click path: the user's own instance is running (no debug
@@ -680,14 +701,6 @@ foreach ($a in $Cfg.apps) {
     # ── Panel click path (Trae credits center): the claim button is always
     #    present in the dropdown panel on the user's own instance - no GTM
     #    popup needed, no debug port involved. ──
-    if ($a.panel -and $procs.Count -eq 0) {
-        # Launching a debug instance is pointless for panel apps: the popup is
-        # suppressed there and the panel needs the user's real session. Skip
-        # (no stamp) so the watch picks the app up once the user opens it.
-        Log ("SKIP {0}: not running - panel apps are only handled on the user's own instance" -f $a.name)
-        $results += ("SKIP  " + $a.name + " (not running)")
-        continue
-    }
     if ($a.panel -and $procs.Count -gt 0 -and -not (Test-CdpPort $port)) {
         $panelVerdict = Invoke-PanelSignin $a
         Log ("RESULT {0}: {1} [panel]" -f $a.name, $panelVerdict)
@@ -804,4 +817,4 @@ foreach ($a in $Cfg.apps) {
 
 Log ("==== run done ====")
 Log ($results -join " | ")
-Remove-Item $LockFile -Force -ErrorAction SilentlyContinue
+if ($LockStream) { $LockStream.Dispose() }

@@ -110,11 +110,16 @@ async function bubbleClaim(ws, sleep) {
   for (let k = 0; k < 6; k++) {
     const card = await shadowCard(ws);
     if (card.go && /领取|签到/.test(card.goText || '')) {
-      await boxClick(ws, card.go, 24);
-      for (let i = 0; i < 10; i++) {
-        await sleep(1000);
-        const r = JSON.parse(await evaluate(ws, BUBBLE_JS, 4000));
-        if (r.last === r.day) return 'OK clicked "' + (card.goText || '领取') + '" (bubble)';
+      // two click attempts with a long poll each: on 2026-12-24 the click
+      // landed but the localStorage marker took longer than the first poll,
+      // closing the app as UNVERIFIED and losing the day's credits.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await boxClick(ws, card.go, 24);
+        for (let i = 0; i < (attempt ? 15 : 10); i++) {
+          await sleep(1000);
+          const r = JSON.parse(await evaluate(ws, BUBBLE_JS, 4000));
+          if (r.last === r.day) return 'OK clicked "' + (card.goText || '领取') + '" (bubble)';
+        }
       }
       return 'CLICKED "' + card.goText + '" (bubble) UNVERIFIED';
     }
