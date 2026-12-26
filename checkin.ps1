@@ -633,23 +633,55 @@ foreach ($a in $Cfg.apps) {
         }
     }
 
-    # ── Card/panel/UIA apps are only handled on the user's own running
-    #    instance: their card or popup NEVER renders in tool-launched debug
-    #    instances (Tuanjie card, Trae popup suppressed for debug, Doubao
-    #    popup likewise), so launching one is a heavy waste (a full Unity
-    #    editor boot for Tuanjie) that only ever yields NOTFOUND. Skip
-    #    without stamping; the watch handles the app once the user opens it. ──
+    # ── Card/panel/UIA apps only render their card or popup in a NORMALLY
+    #    launched instance: debug ones get it suppressed (Tuanjie card, Trae
+    #    and Doubao popups - nine straight NOTFOUNDs 12-12..12-20 proved it).
+    #    So when the app is not running we launch it PLAIN (no debug port)
+    #    and let the pixel/UIA/panel click paths take over on the very
+    #    instance that actually shows the UI, closing it afterwards. ──
     if (($a.clickcard -or $a.uia -or $a.panel) -and $procs.Count -eq 0) {
-        Log ("SKIP {0}: not running - card/panel/uia apps are only handled on the user's own instance" -f $a.name)
-        $results += ("SKIP  " + $a.name + " (not running)")
-        continue
+        if (-not $a.launchPlain) {
+            Log ("SKIP {0}: not running - card/panel/uia apps are only handled on the user's own instance" -f $a.name)
+            $results += ("SKIP  " + $a.name + " (not running)")
+            continue
+        }
+        if (-not (Test-Path $a.exe)) {
+            Log ("FAIL {0}: exe not found {1}" -f $a.name, $a.exe)
+            $results += ("FAIL  " + $a.name + " (exe missing)")
+            continue
+        }
+        $wd = Split-Path -Parent $a.exe
+        if ($wd) { Start-Process -FilePath $a.exe -WorkingDirectory $wd -ErrorAction SilentlyContinue | Out-Null }
+        else { Start-Process -FilePath $a.exe -ErrorAction SilentlyContinue | Out-Null }
+        $started = $true
+        Log ("START {0} (plain launch, no debug port)" -f $a.name)
+        $dl0 = (Get-Date).AddSeconds([Math]::Max(10, [int]$a.waitSeconds))
+        while ((Get-Date) -lt $dl0) {
+            Start-Sleep -Seconds 3
+            $procs = @(Get-Process -Name $a.process -ErrorAction SilentlyContinue)
+            if ($procs.Count -gt 0) { break }
+        }
+        if ($procs.Count -eq 0) {
+            Log ("FAIL {0}: plain launch produced no process" -f $a.name)
+            $results += ("FAIL  " + $a.name + " (no process)")
+            continue
+        }
+        Start-Sleep -Seconds 10   # give the main window a moment to render
     }
 
     # ── Coordinate-click path: the user's own instance is running (no debug
     #    port). Find the card button by pixel color and click it. ──
     if ($a.clickcard -and $procs.Count -gt 0 -and -not (Test-CdpPort $port)) {
-        $rect = Get-CardWindowRect $a.process
-        $btn = if ($rect) { Find-GreenButton $rect } else { $null }
+        # the card may take a while to appear on a freshly plain-launched
+        # instance - poll for window + green button instead of a single shot
+        $rect = $null; $btn = $null
+        $dlC = (Get-Date).AddSeconds(90)
+        while ((Get-Date) -lt $dlC) {
+            $rect = Get-CardWindowRect $a.process
+            $btn = if ($rect) { Find-GreenButton $rect } else { $null }
+            if ($btn) { break }
+            Start-Sleep -Seconds 6
+        }
         if ($btn) {
             Log ("CARD {0}: green button found at ({1},{2}) run={3}px" -f $a.name, $btn.x, $btn.y, $btn.w)
             Invoke-CardClick $rect $btn.x $btn.y
@@ -679,6 +711,10 @@ foreach ($a in $Cfg.apps) {
             # the day as handled.
             Log ("stamp {0}: NOT set (clickcard app, will re-check)" -f $a.name)
         }
+        if ($started -and -not $a.keepRunning) {
+            Log ("CLOSED {0} (plain instance)" -f $a.name)
+            Get-Process -Name $a.process -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
         continue
     }
 
@@ -686,7 +722,12 @@ foreach ($a in $Cfg.apps) {
     #    instances (Trae). Clicks the real button inside the user's own
     #    running window, no debug port involved. ──
     if ($a.uia -and $procs.Count -gt 0 -and -not (Test-CdpPort $port)) {
-        $uiaVerdict = Invoke-UiaSignin $a
+        $uiaVerdict = 'NOTFOUND'
+        for ($ui = 0; $ui -lt 3; $ui++) {
+            $uiaVerdict = Invoke-UiaSignin $a
+            if ($uiaVerdict -ne 'NOTFOUND') { break }
+            Start-Sleep -Seconds 10
+        }
         Log ("RESULT {0}: {1} [uia]" -f $a.name, $uiaVerdict)
         $results += ($a.name + ": " + $uiaVerdict + " [uia]")
         if (($uiaVerdict -eq 'OK' -or $uiaVerdict -eq 'ALREADY') -and -not $Only) {
@@ -695,6 +736,10 @@ foreach ($a in $Cfg.apps) {
         } else {
             Log ("stamp {0}: NOT set (uia, will re-check)" -f $a.name)
         }
+        if ($started -and -not $a.keepRunning) {
+            Log ("CLOSED {0} (plain instance)" -f $a.name)
+            Get-Process -Name $a.process -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
         continue
     }
 
@@ -702,7 +747,12 @@ foreach ($a in $Cfg.apps) {
     #    present in the dropdown panel on the user's own instance - no GTM
     #    popup needed, no debug port involved. ──
     if ($a.panel -and $procs.Count -gt 0 -and -not (Test-CdpPort $port)) {
-        $panelVerdict = Invoke-PanelSignin $a
+        $panelVerdict = 'NOTFOUND'
+        for ($pi = 0; $pi -lt 3; $pi++) {
+            $panelVerdict = Invoke-PanelSignin $a
+            if ($panelVerdict -ne 'NOTFOUND') { break }
+            Start-Sleep -Seconds 8
+        }
         Log ("RESULT {0}: {1} [panel]" -f $a.name, $panelVerdict)
         $results += ($a.name + ": " + $panelVerdict + " [panel]")
         if (($panelVerdict -eq 'OK' -or $panelVerdict -eq 'ALREADY') -and -not $Only) {
@@ -710,6 +760,18 @@ foreach ($a in $Cfg.apps) {
             Log ("stamp {0}: {1} recorded" -f $a.name, $Today)
         } else {
             Log ("stamp {0}: NOT set (panel, will re-check)" -f $a.name)
+        }
+        if ($started -and -not $a.keepRunning) {
+            # close ONLY the main-window process - the resident float window
+            # (智能模型路由服务) is a separate 'Trae CN' process that MUST survive
+            if ($script:panelHwnd -and $script:panelHwnd -ne [IntPtr]::Zero) {
+                $mpid = 0
+                [WinCard]::GetWindowThreadProcessId($script:panelHwnd, [ref]$mpid) | Out-Null
+                if ($mpid -gt 0) {
+                    Log ("CLOSED {0} (plain instance, main window pid {1})" -f $a.name, $mpid)
+                    Stop-Process -Id $mpid -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
         continue
     }
