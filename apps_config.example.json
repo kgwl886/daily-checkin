@@ -1,18 +1,18 @@
 {
-  "comment": "每日签到/领积分配置模板。直接运行 detect_apps.ps1（或 install.ps1）即可自动识别本机已安装的客户端并生成 apps_config.json，无需手工复制本文件。字段说明：actions=要点击的按钮文字（先精确后模糊）；done=出现即视为完成；openers=先点开的入口文字；refreshAt=每日刷新时间(HH:mm)，此前跳过；retries=NOTFOUND 时每 5 秒重试次数；notfoundRecheck=当天 NOTFOUND 后允许巡查任务补开应用重试的次数（弹窗型应用建议 2）；uia=true 走 UIAutomation 按按钮名在你开着的实例里点击；panel=true 走积分面板坐标点击（激活用户窗口→点标题栏积分入口图标→点面板内白底按钮→像素 diff 复验，winTitle=主窗口标题正则）；keepRunning=false 时工具自己启动的客户端签到后会被关掉；webview2=true 的应用（Tauri/WebView2）通过环境变量注入调试端口；bubble=true 走 closed-shadow 气泡专用流程；clickcard=true 走坐标点卡流程（不重启用户实例）。",
+  "comment": "每日签到/领积分配置模板。直接运行 detect_apps.ps1（或 install.ps1）即可自动识别本机已安装的客户端并生成 apps_config.json，无需手工复制本文件。字段说明：api=true 走官方 HTTP 接口签到（trae_api.js：解密本地登录态调 checkin_credits status/claim，免 GUI 免进程，失败自动回落 GUI 通道）；actions=要点击的按钮文字（先精确后模糊）；done=出现即视为完成；openers=先点开的入口文字；refreshAt=每日刷新时间(HH:mm)，此前跳过；retries=NOTFOUND 时每 5 秒重试次数；notfoundRecheck=当天 NOTFOUND 后允许巡查任务补开应用重试的次数（弹窗型应用建议 2）；uia=true 走 UIAutomation 按按钮名在你开着的实例里点击；panel=true 走积分面板坐标点击（激活用户窗口→点标题栏积分入口图标→点面板内白底按钮→像素 diff 复验，winTitle=主窗口标题正则）；keepRunning=false 时工具自己启动的客户端签到后会被关掉；webview2=true 的应用（Tauri/WebView2）通过环境变量注入调试端口；bubble=true 走 closed-shadow 气泡专用流程；clickcard=true 走坐标点卡流程（不重启用户实例）。",
   "apps": [
     {
       "name": "Trae CN",
       "enabled": true,
-      "note": "签到走积分中心常驻按钮（panel）：标题栏右侧绿色积分图标点开下拉面板，白底签到按钮永远在，不依赖会被屏蔽/消耗的 GTM 弹窗。panel=激活用户窗口→面板没开就点积分入口→点白底按钮→像素 diff 复验，失败不盖章等巡查重试；winTitle=主窗口标题的正则",
+      "note": "签到首选 api 通道（trae_api.js）：解密本地登录态调官方 checkin_credits 接口，免 GUI 免进程，passive 可跑，checked_in 为权威判定；token 失效回落 panel 坐标点击（需主窗口可见）；winTitle=主窗口标题的正则",
       "process": "Trae CN",
       "exe": "",
       "port": 9410,
       "waitSeconds": 60,
       "retries": 8,
       "keepRunning": false,
+      "api": true,
       "panel": true,
-      "launchPlain": true,
       "winTitle": "TRAE CN",
       "openers": [],
       "actions": ["签到", "立即签到", "签到领积分", "领取积分", "立即领取", "领取", "Check In"],

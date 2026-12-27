@@ -121,12 +121,20 @@ Start-ScheduledTask -TaskName DailyCheckin
 ```
 
 - `retries`：一次没找到按钮时，每隔 5 秒重试一次（IDE 面板加载慢时有用）。
+- `api`：走**官方 HTTP 接口**签到（`trae_api.js`，Trae CN 专用）：解密 `%APPDATA%\Trae CN\User\globalStorage\storage.json`
+  里的登录态信封（AES-128-CBC，盐值常量运行时从客户端 `main.js` 的 byteCrypto 模块提取、失败用内嵌兜底），
+  调 `POST https://api.trae.cn/trae/api/v2/ug/checkin_credits/status` 查询、`/claim` 领取（幂等，可重入）。
+  **免 GUI、免窗口、免进程**，巡查（Passive）模式也能跑；服务器返回的 `checked_in` 是权威判定，不再靠像素猜。
+  头部要求 `Authorization: Cloud-IDE-JWT <token>` + `x-device-id`（取自 storage.json 的 `iCubeAuthInfo://icube-dc:<数字>` 键名，
+  缺失 claim 返回 9004）。token 约 14 天有效：`NOAUTH` 时打开一次 Trae CN 客户端即自动续期（客户端自己会刷新 storage.json），
+  次日自愈。限流（9074）不盖章等巡查重试；其它失败回落 GUI 通道。盐值/接口随客户端版本可能变化，
+  以本机 `resources/app/out/main.js` 为准（脚本会自动重新提取）。
 - `uia`：走 UIAutomation，在**用户开着的实例**里按按钮名（actions 精确匹配）点击并
   复验。适用于弹窗只在用户实例渲染、调试口实例被屏蔽的应用（Trae）。此类应用
   NOTFOUND 不盖章，巡查任务会持续重试。
-- `panel`：走积分面板坐标点击（Trae 积分中心专用）：激活用户实例 → 面板没开就点
+- `panel`：走积分面板坐标点击（Trae 积分中心兜底通道）：激活用户实例 → 面板没开就点
   标题栏右侧绿色积分入口图标 → 面板内找白底签到按钮（像素检测）→ 真实点击 →
-  前后像素 diff 复验。签到按钮常驻面板，不依赖会被屏蔽/消耗的 GTM 弹窗。
+  前后像素 diff 复验。需要主窗口可见（最小化/被遮挡会失败），只在 api 通道失败时兜底。
   `winTitle` 为主窗口标题正则。失败（NOTFOUND/UNVERIFIED）不盖章，巡查重试。
 - `launchPlain`：配合 card/uia/panel 使用——应用没运行时**正常启动**（不带调试口）。
   这类应用的弹窗/签到卡只在正常启动的实例里渲染（调试实例一律被屏蔽），启动后
@@ -154,10 +162,18 @@ Start-ScheduledTask -TaskName DailyCheckin
 
 - **只接管「自己启动」的客户端。** 如果你开机时手动先打开了某个客户端（它没有 `--remote-debugging-port`），
   工具连不上，会写一行 `SKIP ... already running without debug port` 然后跳过。想让工具接管，先把它关掉。
-- **Trae CN 已启用（2026-11-23 真实验证）。** 签到入口不是积分面板里的固定按钮，而是启动后自动弹出的
-  「签到领积分」活动弹窗（workbench 主窗口 DOM 里的 GTM checkin_lottery 弹窗）：
-  - 弹窗按钮文字是服务端下发的「签到」，点击后弹窗变为「已签到」→ `done` 命中记 OK/ALREADY；
-  - 若当天已签过或弹窗没出现，日志记 `NOTFOUND` 属正常（不代表没签，第二天弹窗会再出现）；
+- **Trae CN 已启用（api 通道 2026-12-27 真实验证）。** 签到 = 积分中心每日签到（50+100 积分/天），走
+  **官方 HTTP 接口**（`api: true` + `trae_api.js`），不再依赖 GUI：
+  - 登录态信封 `iCubeAuthInfo://icube.cloudide` 解密流程已逆向验证（`tc` 头 + 32B 随机数 + AES-128-CBC，
+    SHA-512 完整性校验，密钥 = SHA512(SHA512(random) + SALT_C^SALT_D)），token/userId/userRegion/host
+    全部取自明文 JSON；
+  - `claim` 接口幂等（已签到状态下调用返回 `{"code":0}`，不会重复领取）；
+  - 服务器返回的 `checked_in` 是权威判定 —— 之前 panel 像素通道连续 NOTFOUND 的根因是
+    **用户 Trae 主窗口常最小化/无窗口**（panel 通道的前提根本不成立），而非签到失败；
+  - `NOAUTH`（token 过期，约 14 天）时打开一次 Trae CN 客户端即自动续期，次日自愈；
+  - 历史 GUI 通道（CDP 调试实例 / UIA / plain launch / panel 坐标点击）均已证实对 Trae 无效或
+    极不稳定，panel 保留为 API 失败时的兜底；`launchPlain` 已移除（路由服务吞启动请求，主窗口
+    永远出不来，只会留泄漏进程）；
   - 早期误报（点到了 AI 聊天回复里含「签到」的整句话）已修复：`cdp.js` 的模糊兜底匹配现在只认
     真实控件（button/a/[role]/aria-label/class 含 button），长句文本一律不点。
 - **Qoder CN 已启用（权益中心每日领 100 Credits）。** 链路 = 左下角「打开用户菜单」→「权益中心」→

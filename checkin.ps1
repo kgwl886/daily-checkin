@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet('run', 'scan')] [string]$Mode = 'run',
     [string]$Only = '',
     [switch]$Force,   # bypass per-app once-per-day stamps
@@ -621,6 +621,47 @@ foreach ($a in $Cfg.apps) {
     $port = [int]$a.port
     $started = $false
     $procs = @(Get-Process -Name $a.process -ErrorAction SilentlyContinue)
+
+    # ── API path (Trae credits): claim via the official HTTP API using the
+    #    local login envelope decrypted by trae_api.js. Needs no GUI, no
+    #    window and no running process at all (works in passive watch, works
+    #    while minimized) and checked_in from the server is the authoritative
+    #    state. OK/ALREADY locks the day; BUSY retries on the next watch run;
+    #    NOAUTH/NOLOGIN/ERROR fall through to the GUI fallback channels
+    #    (panel) so a bad token never falsely locks the day. Token refresh
+    #    self-heals: opening Trae once rewrites storage.json. ──
+    if ($a.api) {
+        $apiJs = Join-Path $Root 'trae_api.js'
+        if (Test-Path $apiJs) {
+            Log ("API {0}: claiming via HTTP (no GUI needed)" -f $a.name)
+            $apiOut = (& $Node $apiJs auto 2>&1 | Out-String).Trim()
+            $apiLines = @($apiOut -split "`r?`n" | Where-Object { $_.Trim() })
+            foreach ($aln in $apiLines) { Log ("API {0}: {1}" -f $a.name, $aln.Trim()) }
+            $apiLine = if ($apiLines.Count) { $apiLines[-1].Trim() } else { '' }
+            if ($apiLine -match '^(OK|ALREADY)$') {
+                Log ("RESULT {0}: {1} [api]" -f $a.name, $apiLine)
+                $results += ($a.name + ": " + $apiLine + " [api]")
+                if (-not $Only) {
+                    Set-Content -Path $appStamp -Value $Today -Encoding UTF8
+                    Log ("stamp {0}: {1} recorded" -f $a.name, $Today)
+                }
+                continue
+            }
+            if ($apiLine -match '^BUSY') {
+                # server rate-limited (9074): do not lock the day, the watch
+                # task retries every 10 min; the GUI path would hit the same
+                # server-side limit, so no point falling through
+                Log ("RESULT {0}: BUSY [api] (rate limited, will re-check)" -f $a.name)
+                $results += ($a.name + ": BUSY [api]")
+                continue
+            }
+            # NOAUTH / NOLOGIN / ERROR - let the panel path try (the user's
+            # GUI session may still work when the token envelope is stale)
+            Log ("API {0}: non-terminal verdict '{1}', falling back to GUI channels" -f $a.name, $apiLine)
+        } else {
+            Log ("API {0}: trae_api.js missing, using GUI channels" -f $a.name)
+        }
+    }
 
     # ── Passive watch mode: never launch anything, EXCEPT apps parked in the
     #    pending NOTFOUND re-check state (bounded by their notfoundRecheck). ──
