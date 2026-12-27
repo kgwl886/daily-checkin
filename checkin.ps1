@@ -650,6 +650,13 @@ foreach ($a in $Cfg.apps) {
             $results += ("FAIL  " + $a.name + " (exe missing)")
             continue
         }
+        # remember which pids existed BEFORE the launch: some apps keep
+        # resident processes we must never kill (Trae's float window
+        # 智能模型路由服务 is one of them), and some plain launches never
+        # produce a main window (Trae's launch request is swallowed by the
+        # resident service) - the pid diff is the only safe kill set.
+        $script:plainBefore = @{}
+        foreach ($pp in (Get-Process -Name $a.process -ErrorAction SilentlyContinue)) { $script:plainBefore[$pp.Id] = $true }
         $wd = Split-Path -Parent $a.exe
         if ($wd) { Start-Process -FilePath $a.exe -WorkingDirectory $wd -ErrorAction SilentlyContinue | Out-Null }
         else { Start-Process -FilePath $a.exe -ErrorAction SilentlyContinue | Out-Null }
@@ -713,7 +720,9 @@ foreach ($a in $Cfg.apps) {
         }
         if ($started -and -not $a.keepRunning) {
             Log ("CLOSED {0} (plain instance)" -f $a.name)
-            Get-Process -Name $a.process -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Get-Process -Name $a.process -ErrorAction SilentlyContinue |
+                Where-Object { -not $script:plainBefore.ContainsKey($_.Id) } |
+                Stop-Process -Force -ErrorAction SilentlyContinue
         }
         continue
     }
@@ -738,7 +747,9 @@ foreach ($a in $Cfg.apps) {
         }
         if ($started -and -not $a.keepRunning) {
             Log ("CLOSED {0} (plain instance)" -f $a.name)
-            Get-Process -Name $a.process -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Get-Process -Name $a.process -ErrorAction SilentlyContinue |
+                Where-Object { -not $script:plainBefore.ContainsKey($_.Id) } |
+                Stop-Process -Force -ErrorAction SilentlyContinue
         }
         continue
     }
@@ -762,16 +773,13 @@ foreach ($a in $Cfg.apps) {
             Log ("stamp {0}: NOT set (panel, will re-check)" -f $a.name)
         }
         if ($started -and -not $a.keepRunning) {
-            # close ONLY the main-window process - the resident float window
-            # (智能模型路由服务) is a separate 'Trae CN' process that MUST survive
-            if ($script:panelHwnd -and $script:panelHwnd -ne [IntPtr]::Zero) {
-                $mpid = 0
-                [WinCard]::GetWindowThreadProcessId($script:panelHwnd, [ref]$mpid) | Out-Null
-                if ($mpid -gt 0) {
-                    Log ("CLOSED {0} (plain instance, main window pid {1})" -f $a.name, $mpid)
-                    Stop-Process -Id $mpid -Force -ErrorAction SilentlyContinue
-                }
-            }
+            # plain launch of Trae may never produce a main window (the
+            # resident float service swallows the activation request) - kill
+            # ONLY the pids this launch created, never pre-existing ones
+            Log ("CLOSED {0} (plain instance)" -f $a.name)
+            Get-Process -Name $a.process -ErrorAction SilentlyContinue |
+                Where-Object { -not $script:plainBefore.ContainsKey($_.Id) } |
+                Stop-Process -Force -ErrorAction SilentlyContinue
         }
         continue
     }
