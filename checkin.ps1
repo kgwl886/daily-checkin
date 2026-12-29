@@ -87,6 +87,10 @@ if ($Mode -eq 'run' -and -not $Passive) {
     }
     if ($netOk) { Log ("network ready after {0}s" -f $ni) }
     else { Log 'network NOT ready after 40s, continuing anyway' }
+    # sweep crash-report popups left behind by an earlier force-kill: Unity's
+    # UnityCrashHandler64 can appear minutes after the kill and sit on screen
+    Get-Process -Name 'UnityCrashHandler64' -ErrorAction SilentlyContinue |
+        Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
 # ──────────────────────────────────────────────
@@ -118,6 +122,8 @@ public class WinCard {
   [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
 }
 "@
 }
@@ -235,6 +241,26 @@ function Find-GreenButton($rect) {
     foreach ($c in $cands) { if (-not $best -or $c.y -gt $best.y) { $best = $c } }
     if ($best) { return @{ x = $best.x; y = $best.y; w = $best.w } }
     return $null
+}
+
+function Close-PlainInstance([string]$procName, [string]$appName) {
+    # Close gracefully first: force-killing a Unity editor makes it spawn
+    # UnityCrashHandler64, whose crash-report window pops on the user MINUTES
+    # later. WM_CLOSE lets it exit cleanly (no crash, no popup). Survivors get
+    # force-killed after a grace period, and any crash handler that still
+    # appeared is swept (it belongs to THIS launch's victim - never to the
+    # user's own Unity session, which pid-reuse aside is long dead).
+    Get-Process -Name $procName -ErrorAction SilentlyContinue |
+        Where-Object { -not $script:plainBefore.ContainsKey($_.Id) } |
+        ForEach-Object { $null = $_.CloseMainWindow() }
+    Start-Sleep -Seconds 5
+    Get-Process -Name $procName -ErrorAction SilentlyContinue |
+        Where-Object { -not $script:plainBefore.ContainsKey($_.Id) } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+    Log ("CLOSED {0} (plain instance)" -f $appName)
+    Start-Sleep -Seconds 6
+    Get-Process -Name 'UnityCrashHandler64' -ErrorAction SilentlyContinue |
+        Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
 function Invoke-CardClick($hwndRect, $x, $y) {
@@ -681,6 +707,20 @@ foreach ($a in $Cfg.apps) {
     #    and let the pixel/UIA/panel click paths take over on the very
     #    instance that actually shows the UI, closing it afterwards. ──
     if (($a.clickcard -or $a.uia -or $a.panel) -and $procs.Count -eq 0) {
+        # never pop windows over a fullscreen app (game/video): a foreground
+        # window covering the whole screen means the user is busy - skip
+        # without stamping so a later, quieter trigger retries
+        $sw0 = [WinCard]::GetSystemMetrics(0); $sh0 = [WinCard]::GetSystemMetrics(1)
+        $fg = [WinCard]::GetForegroundWindow()
+        if ($fg -ne [IntPtr]::Zero) {
+            $fr = New-Object WinCard+RECT
+            [WinCard]::GetWindowRect($fg, [ref]$fr) | Out-Null
+            if (($fr.R - $fr.L) -ge $sw0 -and ($fr.B - $fr.T) -ge $sh0) {
+                Log ("SKIP {0}: fullscreen app in foreground, plain launch deferred" -f $a.name)
+                $results += ("SKIP  " + $a.name + " (fullscreen)")
+                continue
+            }
+        }
         if (-not $a.launchPlain) {
             Log ("SKIP {0}: not running - card/panel/uia apps are only handled on the user's own instance" -f $a.name)
             $results += ("SKIP  " + $a.name + " (not running)")
@@ -735,6 +775,14 @@ foreach ($a in $Cfg.apps) {
             Invoke-CardClick $rect $btn.x $btn.y
             Start-Sleep -Seconds 4
             $btn2 = Find-GreenButton $rect
+            if ($btn2) {
+                # a click can be swallowed while the window is still coming
+                # up - retry once before declaring UNVERIFIED
+                Log ("CARD {0}: button still there, clicking again" -f $a.name)
+                Invoke-CardClick $rect $btn2.x $btn2.y
+                Start-Sleep -Seconds 4
+                $btn2 = Find-GreenButton $rect
+            }
             if (-not $btn2) {
                 Log ("RESULT {0}: OK clicked signin card (button gone)" -f $a.name)
                 $results += ($a.name + ": OK [card]")
@@ -759,12 +807,7 @@ foreach ($a in $Cfg.apps) {
             # the day as handled.
             Log ("stamp {0}: NOT set (clickcard app, will re-check)" -f $a.name)
         }
-        if ($started -and -not $a.keepRunning) {
-            Log ("CLOSED {0} (plain instance)" -f $a.name)
-            Get-Process -Name $a.process -ErrorAction SilentlyContinue |
-                Where-Object { -not $script:plainBefore.ContainsKey($_.Id) } |
-                Stop-Process -Force -ErrorAction SilentlyContinue
-        }
+        if ($started -and -not $a.keepRunning) { Close-PlainInstance $a.process $a.name }
         continue
     }
 
@@ -786,12 +829,7 @@ foreach ($a in $Cfg.apps) {
         } else {
             Log ("stamp {0}: NOT set (uia, will re-check)" -f $a.name)
         }
-        if ($started -and -not $a.keepRunning) {
-            Log ("CLOSED {0} (plain instance)" -f $a.name)
-            Get-Process -Name $a.process -ErrorAction SilentlyContinue |
-                Where-Object { -not $script:plainBefore.ContainsKey($_.Id) } |
-                Stop-Process -Force -ErrorAction SilentlyContinue
-        }
+        if ($started -and -not $a.keepRunning) { Close-PlainInstance $a.process $a.name }
         continue
     }
 
@@ -813,15 +851,7 @@ foreach ($a in $Cfg.apps) {
         } else {
             Log ("stamp {0}: NOT set (panel, will re-check)" -f $a.name)
         }
-        if ($started -and -not $a.keepRunning) {
-            # plain launch of Trae may never produce a main window (the
-            # resident float service swallows the activation request) - kill
-            # ONLY the pids this launch created, never pre-existing ones
-            Log ("CLOSED {0} (plain instance)" -f $a.name)
-            Get-Process -Name $a.process -ErrorAction SilentlyContinue |
-                Where-Object { -not $script:plainBefore.ContainsKey($_.Id) } |
-                Stop-Process -Force -ErrorAction SilentlyContinue
-        }
+        if ($started -and -not $a.keepRunning) { Close-PlainInstance $a.process $a.name }
         continue
     }
 
