@@ -34,8 +34,13 @@ if (-not (Test-Path (Join-Path $Root 'apps_config.json'))) {
     throw "apps_config.json missing after detection. Run detect_apps.ps1 and edit it manually."
 }
 
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Mode run' -f $Script)
+# conhost --headless: Win11's default terminal is Windows Terminal, which
+# IGNORES -WindowStyle Hidden and pops a visible empty PowerShell window for
+# the whole run (minutes since the plain-launch feature). Running powershell
+# under a headless conhost shows nothing at all, whatever the default
+# terminal is (build >= 22621).
+$action = New-ScheduledTaskAction -Execute 'conhost.exe' `
+    -Argument ('--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Mode run' -f $Script)
 
 if ($Time) {
     # fixed daily time, e.g. 09:30
