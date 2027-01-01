@@ -61,6 +61,7 @@
       "retries": 6,
       "keepRunning": false,
       "uia": true,
+      "uiaPollSeconds": 150,
       "launchPlain": true,
       "notfoundRecheck": 2,
       "openers": [],

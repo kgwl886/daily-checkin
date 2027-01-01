@@ -346,10 +346,22 @@ function Invoke-UiaSignin($a) {
         return $null
     }
 
-    # already-claimed state: a button whose name contains any done text
-    $hit = & $findHit $acts $dones
-    if ($hit -and ($dones | Where-Object { $hit.name -like "*$_" })) {
-        return 'ALREADY'
+    # Chromium apps (Doubao) build their accessibility tree LAZILY: the
+    # first UIA query returns only window-chrome buttons (~14 elements) and
+    # the full web tree appears a few seconds AFTER that first query
+    # touched the window (12 straight NOTFOUNDs 12-20..12-31 were exactly
+    # this). The signin card itself pops even later (>90s on a fresh
+    # launch), so poll for uiaPollSeconds (default 16) instead of a fixed
+    # handful of rounds.
+    $hit = $null
+    $dlUia = (Get-Date).AddSeconds([Math]::Max(16, [int]$a.uiaPollSeconds))
+    while ((Get-Date) -lt $dlUia) {
+        $hit = & $findHit $acts $dones
+        if ($hit -and ($dones | Where-Object { $hit.name -like "*$_" })) {
+            return 'ALREADY'
+        }
+        if ($hit) { break }
+        Start-Sleep -Seconds 5
     }
     if (-not $hit) { return 'NOTFOUND' }
 
